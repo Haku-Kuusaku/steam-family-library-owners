@@ -21,11 +21,46 @@ function familyLensAllowedIds(appIndex, selectedMembers, mode, ownedByIds) {
   return ids;
 }
 
+// Steam 为非 Steam 快捷方式保留 32 位 AppID 的最高位；也兼容宿主给出的有符号形式。
+function familyLensIsNonSteamId(value) {
+  const id = Number(value);
+  if (!Number.isInteger(id) || id < -0x80000000 || id > 0xffffffff) return false;
+  const unsigned = id < 0 ? id + 0x100000000 : id;
+  return unsigned >= 0x80000000;
+}
+
+function familyLensKeepNonSteam(selectedMembers, mode, meId) {
+  if (!selectedMembers.length) return true;
+  return meId != null && selectedMembers.includes(meId) &&
+    (mode === 'union' || selectedMembers.length === 1);
+}
+
+function familyLensAllowsAppId(appid, allowedIds, selectedMembers, mode, meId) {
+  return allowedIds.has(appid) ||
+    (familyLensKeepNonSteam(selectedMembers, mode, meId) && familyLensIsNonSteamId(appid));
+}
+
+function familyLensNextSelection(selectedMembers, mode, value) {
+  if (value === null) return { members: [], mode: 'union' };
+  const members = selectedMembers.includes(value)
+    ? selectedMembers.filter((id) => id !== value) : [...selectedMembers, value];
+  return { members, mode: !members.length || mode !== 'intersection' ? 'union' : 'intersection' };
+}
+
+function familyLensNextMode(selectedMembers, mode, value) {
+  if (value === 'all') return { members: [], mode: 'union' };
+  if (!selectedMembers.length || (value !== 'union' && value !== 'intersection')) {
+    return { members: selectedMembers, mode };
+  }
+  return { members: selectedMembers,
+    mode: value === 'intersection' && mode === 'intersection' ? 'union' : value };
+}
+
 function familyLensMergeHomeIds(original, current, validIds) {
-  const merged = original.filter((id) => validIds.has(id));
+  const merged = original.filter((id) => validIds.has(id) || familyLensIsNonSteamId(id));
   const seen = new Set(merged);
   for (const id of current) {
-    if (validIds.has(id) && !seen.has(id)) {
+    if ((validIds.has(id) || familyLensIsNonSteamId(id)) && !seen.has(id)) {
       merged.push(id);
       seen.add(id);
     }
@@ -37,6 +72,8 @@ function familyLensKeepCards(raw, knownCardKeys, libraryRightEdge, detailAppId) 
   const counts = new Map();
   for (const card of raw) counts.set(card.key, (counts.get(card.key) || 0) + 1);
   return raw.filter((card) => {
+    // 云同步异常、选中等状态会改变行类名，已识别的库列表行不要求有三个同类样本。
+    if (card.isLibraryRow) return true;
     if (counts.get(card.key) >= 3) {
       knownCardKeys.add(card.key);
       return true;
@@ -53,9 +90,8 @@ function familyLensKeepCards(raw, knownCardKeys, libraryRightEdge, detailAppId) 
 
 function familyLensNormalizePreferences(value) {
   const raw = value && typeof value === 'object' ? value : {};
-  const placement = raw.placement === 'fixed' ? 'sticky'
-    : ['follow', 'sticky', 'hidden'].includes(raw.placement) ? raw.placement : 'follow';
-  const density = ['standard', 'compact'].includes(raw.density) ? raw.density : 'standard';
+  const placement = !raw.placement && (raw.topOffset != null || raw.verticalOffset != null) ? 'follow'
+    : ['follow', 'sticky', 'hidden'].includes(raw.placement) ? raw.placement : 'sticky';
   const number = (input, fallback, min, max) => Number.isFinite(Number(input))
     ? Math.min(max, Math.max(min, Math.round(Number(input)))) : fallback;
   // 新键只表达从右上角向左/下的距离；旧版有正负偏移，按当前模式迁移并钳到可表示范围。
@@ -63,28 +99,103 @@ function familyLensNormalizePreferences(value) {
   const legacyVertical = Number.isFinite(oldVertical) && raw.verticalOffset != null
     ? oldVertical + (placement === 'follow' ? 56 : 8)
     : raw.placement === 'fixed' ? Number(raw.fixedTopOffset)
-      : placement === 'follow' ? Number(raw.topOffset) : 0;
+      : Number(raw.topOffset);
   const oldHorizontal = Number(raw.horizontalOffset);
   const legacyHorizontal = Number.isFinite(oldHorizontal) && raw.horizontalOffset != null
     ? 18 - oldHorizontal : Number(raw.rightInset);
   return {
     placement,
-    density,
-    opacity: number(raw.opacity, 95, 65, 100),
-    verticalInset: number(raw.verticalInset, Number.isFinite(legacyVertical) ? legacyVertical : 0, 0, 240),
-    horizontalInset: number(raw.horizontalInset, Number.isFinite(legacyHorizontal) ? legacyHorizontal : 0, 0, 200),
+    opacity: number(raw.opacity, 65, 65, 100),
+    verticalInset: number(raw.verticalInset, Number.isFinite(legacyVertical) ? legacyVertical : 50, 0, 240),
+    horizontalInset: number(raw.horizontalInset, Number.isFinite(legacyHorizontal) ? legacyHorizontal : 10, 0, 200),
+    stickyGap: number(raw.stickyGap, 10, 0, 100),
     showAvatars: raw.showAvatars !== false,
+    listShowCopyCount: raw.listShowCopyCount !== false,
+    cardShowCopyCount: raw.cardShowCopyCount !== false,
+    listAvatarLimit: number(raw.listAvatarLimit, 5, 1, 5),
+    cardAvatarLimit: number(raw.cardAvatarLimit, 5, 1, 5),
   };
+}
+
+// 商店标签只用于展示，不覆盖许可数据或改变持有统计。
+function familyLensBadgeStatus(info) {
+  if (info.isDemo) return 'Demo';
+  if (info.isFree === true || info.freeToPlayTag) return '免费';
+  if (info.excludedFromSharing === true) return '非共享';
+  return '';
+}
+
+function familyLensBadgeLabel(info, lenders) {
+  const status = familyLensBadgeStatus(info);
+  if (status) return status;
+  const copies = info.copies || 1;
+  if (copies > 1 && !Array.isArray(lenders)) return lenders === null ? '查询失败' : '查询中';
+  return (info.owner === 0 && !lenders?.length ? 1 : copies) + ' 份';
+}
+
+function familyLensShouldShowBadgeCount(wide, hasStatus, unresolved, preferences) {
+  return (wide ? preferences.listShowCopyCount : preferences.cardShowCopyCount) || hasStatus || unresolved;
+}
+
+function familyLensBadgeAvatarLimit(wide, preferences) {
+  return wide ? preferences.listAvatarLimit : preferences.cardAvatarLimit;
+}
+
+// 0 表示已确认不在游戏页，null 表示老客户端未提供路由。
+function familyLensDetailRoute(path, hash) {
+  const route = path || String(hash || '').replace(/^#/, '');
+  const match = /^\/library\/app\/(\d+)(?:[/?#]|$)/.exec(route);
+  if (match) return Number(match[1]);
+  return /^\/library(?:[/?#]|$)/.test(route) ? 0 : null;
+}
+
+// Steam 桌面详情页把更换封面和徽标的两个控件放在封面容器内。
+// 只用它们定位容器，不读取文件。没有可用路由时才参考选中项和图片。
+function familyLensDetailContainer(doc, win, routeId, selection) {
+  if (routeId === 0) return null;
+  for (const input of doc.querySelectorAll('input[name="fileuploadhero"]')) {
+    const hero = input.parentElement;
+    if (!hero?.querySelector('input[name="fileuploadlogo"]')) continue;
+    const rect = hero.getBoundingClientRect();
+    if (rect.width < 240 || rect.height < 60 || win.getComputedStyle(hero).visibility === 'hidden') continue;
+    const image = hero.querySelector('img[src*="/assets/"][src*="library_hero"],img[src*="/assets/"][src*="/logo"]');
+    const assetId = Number(/\/assets\/(\d+)\//.exec(image?.src || '')?.[1]);
+    const appid = routeId || assetId || Number(selection);
+    if (assetId && routeId && assetId !== routeId) continue;
+    if (Number.isSafeInteger(appid) && appid > 0) return { appid, hero };
+  }
+  return null;
+}
+
+// Steam 将固定操作栏放在滚动容器的包装层之前。只测量外部兄弟节点，
+// 滚动内容中的好友、笔记等栏目即便恰好经过顶端，也不能成为吸附目标。
+function familyLensActionBarBottom(viewport, heroRect, headerBottom, win) {
+  let branch = viewport;
+  for (let depth = 0; branch && depth < 4; depth++, branch = branch.parentElement) {
+    const bar = branch.previousElementSibling;
+    if (!bar) continue;
+    const rect = bar.getBoundingClientRect();
+    if (rect.height < 30 || rect.height > 170 || Math.abs(rect.top - headerBottom) > 5 ||
+        Math.abs(rect.right - heroRect.right) > 24 || rect.width < heroRect.width * 0.85 ||
+        rect.width > heroRect.width + 24) continue;
+    const style = win.getComputedStyle(bar);
+    if (!['absolute', 'fixed', 'sticky'].includes(style.position)) continue;
+    if (style.visibility === 'hidden' || Number(style.opacity) === 0 || Number(style.zIndex) < 0)
+      return headerBottom;
+    return rect.bottom;
+  }
+  return headerBottom;
 }
 
 function familyLensPanelGeometry(heroRect, viewport, panelHeight, preferences) {
   const p = familyLensNormalizePreferences(preferences);
   const headerBottom = Math.max(0, viewport.headerBottom ?? viewport.occlusionBottom ?? 0);
   const occlusionBottom = Math.max(headerBottom, viewport.occlusionBottom ?? headerBottom);
-  const followBase = heroRect.top;
-  const safeTop = occlusionBottom;
-  const baseTop = p.placement === 'sticky' ? Math.max(followBase, safeTop) : followBase;
-  const top = Math.round(baseTop + p.verticalInset);
+  // 垂直偏移属于封面。吸附后不再把同一段间距加到顶栏或操作栏下。
+  const coverTop = heroRect.top + p.verticalInset;
+  // 初始偏移小于吸附间距时，随滚动逐渐留出空隙，避免封面初始位置被推低。
+  const gap = Math.min(p.stickyGap, p.verticalInset + Math.max(0, headerBottom - heroRect.top));
+  const top = Math.round(p.placement === 'sticky' ? Math.max(coverTop, occlusionBottom + gap) : coverTop);
   const right = Math.max(0, Math.round(viewport.width - heroRect.right + p.horizontalInset));
   // 仅随封面真正滚入主顶栏时才裁切；调整非负偏移不会凭空切掉面板顶部。
   const clipTop = p.placement === 'follow' && heroRect.top < headerBottom
@@ -108,21 +219,110 @@ function familyLensTooltipGeometry(anchor, size, viewport) {
   return { left, top };
 }
 
+function familyLensFindHeaderHost(doc) {
+  const viewportWidth = doc.defaultView?.innerWidth || doc.documentElement?.clientWidth || 0;
+  const valid = (element) => {
+    const r = element.getBoundingClientRect();
+    return r.width >= 160 && r.height >= 20 && r.height <= 125 &&
+      (!viewportWidth || r.width >= viewportWidth * .65) &&
+      r.top >= -40 && r.top <= 80 && r.bottom >= 20 && r.bottom <= 140 &&
+      (!viewportWidth || r.right >= viewportWidth - 32);
+  };
+  const choose = (element, selector) => {
+    for (let node = element; node && node !== doc.body && node !== doc.documentElement; node = node.parentElement) {
+      if (valid(node)) {
+        const kind = node.getBoundingClientRect().height > 55 ? 'topbar' : 'nav';
+        return { element: node, kind, selector };
+      }
+    }
+    return null;
+  };
+  const candidates = [
+    '.TopBar .SuperNavBar .SuperNav', '.TopBar .SuperNavBar',
+    '.TopBar [class*="SuperNav"]', '[class*="TopBar"] [class*="SuperNavBar"]',
+    '[class*="SuperNavBar"]', '.TopBar', '[class*="TopBar"]',
+  ];
+  for (const selector of candidates) {
+    for (const element of doc.querySelectorAll(selector)) {
+      const host = choose(element, selector);
+      if (host) return host;
+    }
+  }
+  // 新版 Steam 使用混淆类名与嵌套 div。只在导航行左侧取样，避免逐个遍历游戏节点。
+  for (const x of [100, 145, 220]) {
+    const stack = doc.elementsFromPoint?.(x, 46) || [];
+    for (const node of stack) {
+      if (node === doc.body || node === doc.documentElement || node.closest?.('#fl-bar')) continue;
+      const rect = node.getBoundingClientRect();
+      if (rect.top < 15 || rect.top > 55 || rect.height < 24 || rect.height > 52) continue;
+      const labels = Array.from(node.children || [], (child) => (child.textContent || '').trim());
+      if (!labels.some((s) => /^(库|庫|library)$/i.test(s)) ||
+          !labels.some((s) => /^(商店|社区|社群|store|community)$/i.test(s))) continue;
+      const host = choose(node, 'steam-menu-row');
+      if (host) return host;
+    }
+  }
+  for (const element of doc.querySelectorAll('a,button,[role="link"],[role="button"]')) {
+    if (!/^(库|LIBRARY)$/i.test((element.textContent || '').trim())) continue;
+    const host = choose(element, 'library-nav-ancestor');
+    if (host) return host;
+  }
+  return null;
+}
+
+function familyLensAvatarSources(raw, accountId) {
+  const sources = [];
+  const avatar = String(raw || '').trim();
+  if (/^[0-9a-f]{40}$/i.test(avatar)) sources.push(`https://avatars.steamstatic.com/${avatar}_medium.jpg`);
+  else if (/^https:\/\/(?:[a-z0-9-]+\.)*steamstatic\.com\//i.test(avatar) ||
+           /^https:\/\/steamloopback\.host\/avatarcache\//i.test(avatar)) sources.push(avatar);
+  if (/^\d+$/.test(String(accountId))) {
+    const id = BigInt(accountId);
+    if (id > 0n) {
+      const steamId = id >= 76561197960265728n ? id : id + 76561197960265728n;
+      const local = `https://steamloopback.host/avatarcache/${steamId}.png`;
+      if (!sources.includes(local)) sources.push(local);
+    }
+  }
+  return sources;
+}
+
+function familyLensMemberVisualKey(member) {
+  return `${member.accountId}:${member.avatar || ''}:${member.nickname || ''}:${member.name || ''}`;
+}
+
 function createFamilyLensUi(host) {
   const doc = host.doc;
   const win = host.win;
   const NS = (host.meta && host.meta.namespace) || '__FAMILY_LENS__';
-  const VERSION = 62;
+  const VERSION = 84;
   const ACCOUNT_BASE = 76561197960265728n;
 
-  const AVATAR_URL = (hash) => (hash ? `https://avatars.steamstatic.com/${hash}_medium.jpg` : '');
+  function makeAvatar(raw, accountId, label, fallbackClass = '') {
+    const initials = doc.createElement('span');
+    initials.className = fallbackClass;
+    initials.textContent = label || '?';
+    const sources = familyLensAvatarSources(raw, accountId === 'me' ? state.data?.me?.accountId : accountId);
+    if (!sources.length) return initials;
+    const img = doc.createElement('img');
+    img.referrerPolicy = 'no-referrer';
+    img.draggable = false;
+    let sourceIndex = 0;
+    img.onerror = () => {
+      sourceIndex++;
+      if (sourceIndex < sources.length) img.src = sources[sourceIndex];
+      else img.replaceWith(initials);
+    };
+    img.src = sources[0];
+    return img;
+  }
 
   const state = {
     version: VERSION,
     data: null, // 来自 SharedJSContext 的快照
     lenders: {}, // appid -> [{ accountId, preferred }]
     selectedMembers: [], // 多选成员；空数组=全部
-    filterMode: 'union', // union=总共持有，intersection=共同持有
+    filterMode: 'union', // 未选成员=全部；选中时 union=总共持有，intersection=共同持有
     appIndex: new Map(), // appid -> { owner, copies, canonicalType, isFree, excludedFromSharing }
     freeStatuses: new Map(), // 已向 Steam 详情接口确认的免费标记，跨快照保留
     sharingStatuses: new Map(), // Steam 明确标记「不可家庭共享」的状态
@@ -139,116 +339,117 @@ function createFamilyLensUi(host) {
   // ---------------------------------------------------------------- 样式
   const STYLE_ID = 'fl-style';
   const CSS = `
-    .fl-badge{position:absolute;top:3px;right:5px;z-index:40;display:flex;align-items:center;gap:5px;
-      padding:1px 6px 1px 4px;border-radius:11px;background:rgba(11,14,20,.82);
-      box-shadow:0 1px 4px rgba(0,0,0,.5);pointer-events:none;font-size:10px;line-height:16px;
-      color:#c7d5e0;white-space:nowrap;backdrop-filter:blur(2px);}
-    .fl-badge.is-multi{background:linear-gradient(90deg,rgba(38,86,140,.92),rgba(11,14,20,.86));}
-    .fl-badge.fl-badge-row{top:50%;transform:translateY(-50%);right:8px;}
-    .fl-avatars{display:flex;align-items:center;}
-    .fl-avatars img{width:16px;height:16px;border-radius:50%;border:1px solid rgba(0,0,0,.6);
-      object-fit:cover;display:block;background:#2a3f5a;}
-    .fl-avatars img+img{margin-left:-6px;}
-    .fl-avatars .fl-more{width:16px;height:16px;margin-left:-6px;border-radius:50%;
-      border:1px solid rgba(0,0,0,.6);background:#3d5a80;color:#fff;font-size:9px;
-      display:flex;align-items:center;justify-content:center;}
-    .fl-count{font-weight:600;letter-spacing:.2px;}
-    /* 仅在顶栏 DOM 不可用时回退到库内容区。 */
-    .fl-bar{position:fixed;top:82px;right:18px;z-index:100000;display:flex;align-items:center;gap:6px;
-      padding:6px 9px;border-radius:9px;background:rgba(18,22,30,.94);
-      box-shadow:0 4px 16px rgba(0,0,0,.55);border:1px solid rgba(102,192,244,.18);
-      font-family:inherit;font-size:12px;color:#c7d5e0;pointer-events:none;-webkit-app-region:no-drag;}
-    .TopBar .SuperNavBar .SuperNav:has(> .fl-header){position:relative;}
-    .fl-bar.fl-header{position:absolute;top:0;right:0;height:42px;box-sizing:border-box;
-      padding:2px 6px;gap:4px;border-radius:4px;background:rgba(18,22,30,.88);
-      box-shadow:none;pointer-events:auto;max-width:calc(100% - 510px);overflow-x:auto;scrollbar-width:none;}
-    .fl-bar.fl-header::-webkit-scrollbar{display:none;}
-    .fl-bar.fl-header .fl-title{white-space:nowrap;font-size:12px;}
-    .fl-bar.fl-header .fl-chip{width:36px;height:38px;flex:none;}
-    .fl-bar.fl-header .fl-chip img{width:32px;height:32px;}
-    .fl-bar.fl-header .fl-chip .fl-n{font-size:10px;line-height:12px;}
-    .fl-bar.fl-header .fl-chip.fl-all{height:34px;font-size:12px;}
-    .fl-bar.fl-header .fl-mode{height:34px;flex:none;font-size:11px;padding:0 7px;}
-    .fl-bar button{position:relative;box-sizing:border-box;pointer-events:auto;isolation:isolate;-webkit-app-region:no-drag;}
-    /* 用真实节点覆盖按钮表面；伪元素在 Steam 顶栏的头像区未可靠接收点击。 */
-    .fl-bar button .fl-hit{position:absolute;inset:0;z-index:2;cursor:pointer;pointer-events:auto;
-      -webkit-app-region:no-drag;}
-    .fl-bar .fl-title{font-size:11px;opacity:.7;margin-right:2px;user-select:none;}
-    .fl-chip{position:relative;width:32px;height:39px;border-radius:4px;cursor:pointer;
-      border:2px solid transparent;padding:0;background:transparent;overflow:hidden;transition:border-color .12s;}
-    .fl-chip img{width:28px;height:28px;border-radius:2px;object-fit:cover;display:block;background:#2a3f5a;
-      pointer-events:none;-webkit-user-drag:none;user-select:none;-webkit-app-region:no-drag;}
-    .fl-chip:hover{border-color:rgba(102,192,244,.55);}
-    .fl-chip.fl-on{border-color:#66c0f4;box-shadow:0 0 8px rgba(102,192,244,.65);}
-    .fl-chip .fl-n{position:absolute;left:0;right:0;bottom:0;box-sizing:border-box;text-align:center;background:rgba(11,14,20,.92);
-      border-radius:3px;padding:0 2px;font-size:9px;line-height:12px;color:#c7d5e0;pointer-events:none;}
-    .fl-chip.fl-all{height:28px;display:flex;align-items:center;justify-content:center;font-size:10px;color:#c7d5e0;background:#2a3f5a;}
-    .fl-mode{height:27px;padding:0 6px;border:1px solid #3d5368;border-radius:4px;background:#202d3b;
-      color:#a9bac9;font:inherit;font-size:10px;white-space:nowrap;cursor:pointer;}
-    .fl-mode.fl-on{border-color:#66c0f4;background:#254665;color:#fff;}
-    .fl-settings-button{width:34px;height:34px;flex:none;border:1px solid #3d5368;border-radius:4px;
-      background:#202d3b;color:#c7d5e0;font-size:18px;line-height:1;cursor:pointer;}
-    .fl-settings-button:hover{border-color:#66c0f4;color:#fff;}
-    .fl-bar.fl-header .fl-settings-button{height:34px;}
-    .fl-member-tooltip{position:fixed;z-index:100001;box-sizing:border-box;max-width:min(300px,calc(100vw - 16px));
-      padding:7px 10px;border:1px solid #4c708a;border-radius:5px;background:#17212d;
-      box-shadow:0 5px 16px rgba(0,0,0,.65);color:#c7d5e0;font:12px/1.45 Arial,sans-serif;
-      overflow-wrap:anywhere;white-space:normal;pointer-events:none;}
-    /* 独立跟踪封面坐标；滚动时每帧同步，不依赖 Steam 的定位父节点。 */
-    .fl-panel{position:fixed;z-index:1;box-sizing:border-box;width:276px;padding:10px 12px;
-      border-radius:10px;background:rgba(18,22,30,var(--fl-panel-opacity,.95));border:1px solid rgba(102,192,244,.22);
-      box-shadow:0 6px 22px rgba(0,0,0,.6);font-size:12px;color:#c7d5e0;}
-    .fl-panel.fl-compact{width:242px;padding:7px 9px;font-size:11px;}
-    .fl-panel.fl-compact .fl-holder{padding:1px 0;gap:6px;}
-    .fl-panel.fl-compact .fl-holder img{width:18px;height:18px;}
+    :is(.fl-bar,.fl-panel,.fl-badge,.fl-native-group,.fl-settings-overlay,.fl-member-tooltip,.fl-toast){
+      --fl-blue:#1a9fff;--fl-muted:#b8bcbf;--fl-control:#3d4450;--fl-bg:#23262e;
+      font-family:"Motiva Sans","Motiva Sans fallback",Arial,"Microsoft YaHei",sans-serif;
+      color:#dcdedf;box-sizing:border-box;font-variant-numeric:tabular-nums;}
+    .fl-badge{position:absolute;top:5px;right:5px;z-index:40;display:flex;align-items:center;
+      padding:2px;gap:4px;border-radius:2px;background:rgba(14,20,27,.92);box-shadow:0 1px 3px #0006;
+      pointer-events:none;font-size:11px;line-height:16px;white-space:nowrap;}
+    .fl-badge.fl-badge-row{top:50%;transform:translateY(-50%);right:8px;background:#0e141b80;box-shadow:none;}
+    .fl-avatars{display:flex;align-items:center;gap:1px;}
+    .fl-avatars img,.fl-avatars .fl-more{width:16px;height:16px;display:grid;place-items:center;
+      object-fit:cover;background:#3d4450;color:#fff;font-size:10px;border-radius:1px;}
+    .fl-badge-row .fl-avatars>*+*{margin-left:-3px;box-shadow:-1px 0 #171d25;}
+    .fl-count{padding-right:3px;font-weight:500;}
+    .fl-badge.is-multi .fl-count{color:#75c9ff;}
+    .fl-bar{position:fixed;top:36px;right:12px;height:42px;z-index:100000;display:flex;align-items:center;
+      gap:5px;padding:1px 8px;background:#171d25;max-width:calc(100% - 500px);overflow-x:auto;scrollbar-width:none;
+      font-size:12px;white-space:nowrap;-webkit-app-region:no-drag;}
+    .fl-bar.fl-header{position:absolute;top:0;right:0;background:transparent;}
+    .fl-bar.fl-header.fl-header-topbar{top:auto;bottom:0;}
+    .fl-bar::-webkit-scrollbar{display:none;}
+    .fl-bar .fl-title{color:var(--fl-muted);margin-right:4px;user-select:none;}
+    .fl-bar button,.fl-native-group button,.fl-settings-dialog button{
+      box-sizing:border-box;border:0;border-radius:2px;cursor:pointer;font:inherit;color:#dcdedf;
+      background:var(--fl-control);transition:background-color .12s,color .12s;}
+    .fl-bar button{position:relative;flex:none;isolation:isolate;-webkit-app-region:no-drag;
+      pointer-events:auto;background:#ffffff12;height:30px;padding:0 10px;}
+    .fl-bar button .fl-hit{position:absolute;inset:0;z-index:2;cursor:inherit;pointer-events:auto;-webkit-app-region:no-drag;}
+    .fl-bar button:hover:not(:disabled),.fl-native-group button:hover:not(:disabled),.fl-settings-dialog button:hover{
+      color:white;background:#596472;}
+    .fl-bar button.fl-on,.fl-native-group .fl-mode.fl-on{background:#234b70;color:white;box-shadow:inset 0 -2px var(--fl-blue);}
+    .fl-bar button.fl-chip:not(.fl-all){display:grid;grid-template-rows:26px 12px;justify-items:center;
+      width:32px;height:40px;padding:1px 0;overflow:hidden;background:transparent;}
+    .fl-bar .fl-chip:not(.fl-all) + .fl-chip{margin-left:-3px;}
+    .fl-chip img,.fl-chip .fl-avatar-initial{display:grid;place-items:center;width:26px;height:26px;
+      object-fit:cover;background:var(--fl-control);pointer-events:none;user-select:none;}
+    .fl-chip .fl-n{width:100%;text-align:center;line-height:12px;font-size:10px;color:var(--fl-muted);pointer-events:none;}
+    .fl-bar button.fl-chip.fl-on:not(.fl-all){background:var(--fl-blue);box-shadow:none;}
+    .fl-chip:hover .fl-n,.fl-chip.fl-on .fl-n{color:white;}
+    .fl-bar .fl-settings-button{display:grid;place-items:center;width:32px;padding:0;color:#a9b2bf;}
+    .fl-settings-button svg{width:18px;height:18px;pointer-events:none;}
+    .fl-mode:disabled{opacity:.48;cursor:default;}
+    :is(.fl-bar,.fl-settings-dialog,.fl-native-group) :is(button,select,input):focus-visible{outline:2px solid #66c0f4;outline-offset:-2px;}
+    .fl-member-tooltip,.fl-toast{position:fixed;z-index:100001;max-width:min(320px,95vw);
+      padding:9px 13px;background:#303743;box-shadow:0 3px 14px #0009;border-radius:2px;
+      font-size:13px;line-height:1.5;overflow-wrap:anywhere;white-space:normal;pointer-events:none;}
+    .fl-member-tooltip strong{display:block;color:#66c0f4;margin-bottom:2px;font-weight:500;}
+    .fl-toast{bottom:54px;left:50%;transform:translateX(-50%);border-left:3px solid var(--fl-blue);}
+    .fl-panel{position:fixed;z-index:50;pointer-events:none;width:min(242px,90vw);padding:8px 10px;
+      background:rgba(27,32,40,var(--fl-panel-opacity,.65));box-shadow:0 3px 12px #0006;
+      border-radius:2px;font-size:12px;line-height:1.4;text-shadow:0 1px 2px #0008;}
+    .fl-panel h4{margin:0;font-weight:500;color:white;font-size:13px;}
+    .fl-panel .fl-sub{color:#c0cad5;font-size:11px;margin:2px 0 4px;padding-bottom:4px;border-bottom:1px solid #ffffff21;}
+    .fl-panel .fl-restrict{margin:6px 0;color:#ffd55f;font-size:12px;line-height:1.5;}
+    .fl-holder{display:flex;align-items:center;gap:6px;padding:1px 0;overflow-wrap:anywhere;}
+    .fl-holder img,.fl-holder .fl-initial{width:18px;height:18px;flex:none;display:grid;place-items:center;background:#3d4450;}
     .fl-panel.fl-no-avatars .fl-holder > :first-child:not(:last-child){display:none;}
-    .fl-panel h4{margin:0 0 8px;font-size:12px;font-weight:600;color:#fff;letter-spacing:.3px;}
-    .fl-panel .fl-sub{opacity:.65;font-size:11px;margin-bottom:8px;}
-    .fl-panel .fl-restrict{margin:0 0 8px;padding:6px 7px;border-left:2px solid #e2a03f;
-      background:rgba(226,160,63,.1);color:#eac389;font-size:11px;line-height:1.4;}
-    .fl-holder{display:flex;align-items:center;gap:8px;padding:3px 0;}
-    .fl-holder img{width:22px;height:22px;border-radius:50%;background:#2a3f5a;}
-    .fl-settings-overlay{position:fixed;inset:0;z-index:100002;display:flex;align-items:center;
-      justify-content:center;background:rgba(0,0,0,.55);color:#c7d5e0;font:12px Arial,sans-serif;
-      -webkit-app-region:no-drag;}
-    .fl-settings-dialog{box-sizing:border-box;width:min(390px,92vw);padding:16px;border-radius:9px;
-      border:1px solid #4c708a;background:#17212d;box-shadow:0 10px 35px #000;}
-    .fl-settings-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;}
-    .fl-settings-head h3{margin:0;color:#fff;font-size:16px;}
-    .fl-settings-dialog button,.fl-settings-dialog select,.fl-settings-dialog input{font:inherit;}
-    .fl-settings-dialog button{padding:5px 8px;border:1px solid #4c708a;border-radius:4px;
-      background:#202d3b;color:#c7d5e0;cursor:pointer;}
-    .fl-settings-dialog button:hover{border-color:#66c0f4;color:#fff;}
-    .fl-settings-row{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:9px 0;}
-    .fl-settings-row select{min-width:145px;padding:5px;background:#202d3b;color:#c7d5e0;border:1px solid #4c708a;}
-    .fl-settings-row .fl-range-control{display:grid;grid-template-columns:145px 54px;align-items:center;
-      gap:8px;flex:none;min-width:207px;}
-    .fl-settings-row input[type=range]{box-sizing:border-box;width:145px;margin:0;-webkit-app-region:no-drag;}
-    .fl-settings-row .fl-range-value{width:54px;text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap;}
-    .fl-settings-row label{display:flex;align-items:center;gap:6px;}
-    .fl-settings-note{margin:12px 0;color:#8fa7b8;line-height:1.5;}
-    /* 没有 Steam 原生筛选对象的免安装宿主仍可回退到可逆隐藏。 */
+    .fl-settings-overlay{position:fixed;inset:0;z-index:100002;display:flex;align-items:center;justify-content:center;
+      background:#0009;font-size:14px;line-height:1.4;-webkit-app-region:no-drag;}
+    .fl-settings-dialog{box-sizing:border-box;width:min(520px,94vw);max-height:calc(100vh - 32px);overflow-y:auto;
+      padding:20px 24px;background:linear-gradient(145deg,#303946,#23262e 42%);box-shadow:0 12px 44px #000b;
+      border-top:2px solid var(--fl-blue);scrollbar-color:#67707b transparent;}
+    .fl-settings-head,.fl-settings-footer{display:flex;align-items:center;justify-content:space-between;gap:14px;}
+    .fl-settings-head h3{margin:0;font-weight:500;font-size:20px;color:white;}
+    .fl-settings-head button{background:transparent;padding:0;width:30px;height:30px;font-size:24px;line-height:1;}
+    .fl-settings-dialog h4{margin:17px 0 5px;font-size:13px;font-weight:500;color:#66c0f4;}
+    .fl-settings-row{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:38px;
+      padding:3px 12px;margin:2px 0;background:#ffffff08;}
+    .fl-settings-row:hover{background:#ffffff0f;}
+    .fl-settings-row select,.fl-settings-footer button{font:inherit;background:var(--fl-control);color:white;
+      border:0;border-radius:2px;padding:6px 10px;cursor:pointer;}
+    .fl-settings-row select{width:44%;color-scheme:dark;}
+    .fl-settings-row select:hover{background:#505967;}
+    .fl-settings-row .fl-range-control{display:grid;grid-template-columns:minmax(0,1fr) 54px 18px;align-items:center;
+      gap:6px;width:44%;}
+    .fl-settings-row input{appearance:none;-webkit-app-region:no-drag;cursor:pointer;margin:0;}
+    .fl-settings-row input[type=range]{width:100%;height:5px;background:linear-gradient(to right,var(--fl-blue) var(--fill),#10151c var(--fill));border-radius:3px;}
+    .fl-settings-row input[type=range]::-webkit-slider-thumb{appearance:none;background:#dcdedf;width:14px;height:14px;border-radius:50%;box-shadow:0 1px 4px #0006;}
+    .fl-settings-row input[type=range]:hover::-webkit-slider-thumb{background:white;}
+    .fl-settings-row:has(:disabled){opacity:.45;}
+    .fl-settings-row input:disabled{cursor:default;}
+    .fl-settings-row input[type=number]{box-sizing:border-box;width:100%;height:28px;background:#161b22;border:1px solid #ffffff26;
+      color:white;font:inherit;text-align:center;cursor:text;padding:0 3px;border-radius:2px;user-select:text;}
+    .fl-settings-row input[type=number]::-webkit-inner-spin-button{appearance:none;}
+    .fl-settings-row input[type=number]:focus{outline:1px solid var(--fl-blue);}
+    .fl-range-unit{color:#b6c2d0;font-size:12px;}
+    .fl-settings-row label{display:flex;align-items:center;cursor:pointer;padding:6px 0;}
+    .fl-settings-row input[type=checkbox]{width:34px;height:18px;border-radius:12px;background:#111820;padding:3px;}
+    .fl-settings-row input[type=checkbox]:checked{background:var(--fl-blue);}
+    .fl-settings-row input[type=checkbox]::before{content:"";display:block;width:12px;height:12px;background:#fff;border-radius:50%;transition:transform .12s;}
+    .fl-settings-row input[type=checkbox]:checked::before{transform:translateX(16px);}
+    .fl-settings-footer{margin-top:16px;}
+    .fl-settings-footer button{flex:none;}
+    .fl-settings-note{font-size:12px;color:var(--fl-muted);margin:0;line-height:1.55;}
+    .fl-native-group{display:flex;flex-direction:column;min-width:130px;max-width:186px;font-size:12px;}
+    .fl-native-group .fl-native-label{margin-bottom:7px;color:var(--fl-muted);}
+    .fl-native-group .fl-mode{padding:4px 9px;}
+    .fl-native-group .fl-person{display:flex;align-items:center;gap:6px;padding:4px;text-align:left;width:100%;background:transparent;}
+    .fl-native-group .fl-person.fl-on{background:#234b70;color:white;}
+    .fl-person img,.fl-person .fl-initial{width:18px;height:18px;flex:none;display:grid;place-items:center;background:#3d4450;}
+    .fl-person .fl-box{display:grid;place-items:center;width:14px;height:14px;flex:none;background:#0e141b;}
+    .fl-person.fl-on .fl-box{background:var(--fl-blue);}
     [data-fl-hidden="1"]{visibility:hidden !important;pointer-events:none !important;}
-    .fl-toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);z-index:100001;
-      padding:7px 14px;border-radius:16px;background:rgba(18,22,30,.95);color:#c7d5e0;font-size:12px;
-      box-shadow:0 4px 16px rgba(0,0,0,.5);}
-    /* 窗口窄的时候把筛选条整体收小，别把 Steam 自己的内容挡住 */
-    @media (max-width: 1180px){
-      .fl-bar{gap:3px;padding:5px 7px;}
-      .fl-bar .fl-chip{width:26px;height:32px;border-width:1px;}
-      .fl-bar .fl-chip img{width:24px;height:24px;}
-      .fl-bar .fl-chip .fl-n{font-size:8px;line-height:10px;padding:0 2px;}
-      .fl-bar .fl-chip.fl-all{height:24px;}
-      .fl-bar.fl-header{padding:2px 5px;max-width:calc(100% - 515px);}
-      .fl-bar.fl-header .fl-chip{width:34px;height:38px;}
-      .fl-bar.fl-header .fl-chip img{width:30px;height:30px;}
-      .fl-bar.fl-header .fl-chip.fl-all{height:34px;}
+    @media(max-width:1180px){
+      .fl-bar{gap:3px;padding:1px 4px;}
+      .fl-bar .fl-title{display:none;}
+      .fl-bar button.fl-chip:not(.fl-all){width:28px;}
+      .fl-bar .fl-chip:not(.fl-all) + .fl-chip{margin-left:-1px;}
+      .fl-bar button{padding:0 6px;}
     }
-    @media (max-width: 920px){
-      .fl-bar{max-width:54vw;overflow-x:auto;scrollbar-width:none;}
-      .fl-bar::-webkit-scrollbar{display:none;}
-      .fl-bar.fl-header{max-width:calc(100% - 300px);}
-    }
+    @media(max-width:920px){.fl-bar{max-width:calc(100% - 310px);}}
+    @media(max-width:500px){.fl-settings-dialog{padding:14px;}.fl-settings-row{font-size:12px;padding:3px 6px;}}
   `;
 
   /**
@@ -307,7 +508,7 @@ function createFamilyLensUi(host) {
     state.lastDataAt = Date.now();
     state.dataVersion++;
     state.appIndex = new Map();
-    for (const [appid, owner, copies, canonicalType, isFree, excludedFromSharing] of data.apps || []) {
+    for (const [appid, owner, copies, canonicalType, isFree, excludedFromSharing, isDemo, freeToPlayTag] of data.apps || []) {
       const id = Number(appid);
       if (typeof isFree === 'boolean') state.freeStatuses.set(id, isFree);
       if (typeof excludedFromSharing === 'boolean') state.sharingStatuses.set(id, excludedFromSharing);
@@ -316,6 +517,8 @@ function createFamilyLensUi(host) {
         copies: Number(copies) || 1,
         // 旧快照没有类型字段时保持旧行为，避免宿主升级不同步时把计数清空。
         canonicalType: Number(canonicalType) || 1,
+        isDemo: isDemo === true,
+        freeToPlayTag: freeToPlayTag === true,
         isFree: state.freeStatuses.get(id) ?? null,
         excludedFromSharing: state.sharingStatuses.get(id) ?? null,
       });
@@ -372,7 +575,7 @@ function createFamilyLensUi(host) {
           }
           if (changed) {
             state.dataVersion++;
-            scheduleRender(true);
+            scheduleRender();
           }
           if (typeof isFree !== 'boolean' || typeof excluded !== 'boolean') {
             const attempts = (freeRetry.get(appid)?.attempts || 0) + 1;
@@ -578,8 +781,10 @@ function createFamilyLensUi(host) {
     return false;
   }
 
-  function findCards() {
+  const libraryListSelector = '.ReactVirtualized__Grid.ReactVirtualized__List';
+  function findCards(rowsOnly = null) {
     const raw = [];
+    let list = rowsOnly;
     const seen = new Set();
     // 只处理视口附近：虚拟列表会渲染大量屏幕外的卡片，
     // 全部处理过一次要 28ms、峰值 50ms（滚动时明显掉帧），过滤后只剩视口内的几十张。
@@ -587,17 +792,20 @@ function createFamilyLensUi(host) {
     const vh = win.innerHeight;
     const OVERSCAN = 180;
     let scanned = 0;
-    for (const img of doc.querySelectorAll('img[src*="/assets/"]')) {
-      const src = img.currentSrc || img.src || '';
+    for (const img of (rowsOnly || doc).querySelectorAll('img[src*="/assets/"]')) {
+      // 虚拟行换游戏时，currentSrc 在新图加载前可能仍指向上一款游戏。
+      const src = img.src || img.currentSrc || '';
       const m = APPID_IN_SRC.exec(src);
       if (!m) continue;
       const appid = Number(m[1]);
       // 商店、新闻或收藏拼图会复用同样的 CDN 路径；不在当前库中的 app 一律不是目标。
       if (!state.appIndex.has(appid)) continue;
       const ir = img.getBoundingClientRect();
-      if (ir.width < 16 || ir.height < 16) continue;
+      const rowList = ir.width <= 60 && ir.height <= 60 ? img.closest(libraryListSelector) : null;
+      if (rowsOnly && rowList !== rowsOnly) continue;
+      if (ir.width < (rowList ? 12 : 16) || ir.height < (rowList ? 12 : 16)) continue;
       // Steam 会在游戏卡下叠一张透明的同款封面；角标只应贴在可见那张上。
-      if (win.getComputedStyle(img.parentElement).opacity === '0') continue;
+      if (!rowList && win.getComputedStyle(img.parentElement).opacity === '0') continue;
       // 排除详情页的 hero / logo 大图，它们不是库卡片
       if (ir.width > 460 || ir.height > 700) continue;
       if (
@@ -622,22 +830,25 @@ function createFamilyLensUi(host) {
       const rect = anchor.getBoundingClientRect();
       if (rect.width < 60 || rect.height < 18) continue; // 太小的图标不值得贴角标
 
-      if (isCollectionOverviewCard(anchor)) continue;
+      const isLibraryRow = !!rowList && rect.height <= 48 && rect.width >= 200 && rowList.contains(anchor);
+      if (isLibraryRow && !list) list = rowList;
+      if (rowsOnly && !isLibraryRow) continue;
+      if (!isLibraryRow && isCollectionOverviewCard(anchor)) continue;
 
       /*
        * 左侧栏的「集合」不是游戏，不该贴角标。
        * 集合项（•创作 (12)、Ⅰ 肉鸽 (86)…）的行尾带 "(数字)" 计数，据此排除。
        */
-      const rowText = String(anchor.innerText || '').replace(/\s+/g, ' ').trim();
+      const rowText = String((isLibraryRow ? anchor.textContent : anchor.innerText) || '').replace(/\s+/g, ' ').trim();
       if (/\(\d+\)\s*$/.test(rowText)) continue;
 
       seen.add(anchor);
-      raw.push({ appid, anchor, img, rect, key: cardKey(anchor, rect) });
+      raw.push({ appid, anchor, img, rect, isLibraryRow, key: cardKey(anchor, rect) });
     }
+    if (rowsOnly) return raw;
     state.stats.scanned = scanned;
 
-    const list = doc.querySelector('.ReactVirtualized__Grid.ReactVirtualized__List');
-    const libraryRightEdge = list?.getBoundingClientRect().right || 0;
+    const libraryRightEdge = (list || doc.querySelector(libraryListSelector))?.getBoundingClientRect().right || 0;
     const kept = familyLensKeepCards(raw, knownCardKeys, libraryRightEdge, currentDetailAppId());
     // 卡片样式随 Steam 改版会变，定期忘掉旧特征
     if (knownCardKeys.size > 60) knownCardKeys.clear();
@@ -656,9 +867,9 @@ function createFamilyLensUi(host) {
   }
 
   /** 清理 React 复用节点留下的角标和筛选样式，尤其是游戏卡变成收藏总览卡时。 */
-  function cleanStaleCards(cards) {
+  function cleanStaleCards(cards, root = doc) {
     const active = new Set(cards.map((c) => c.anchor));
-    for (const el of doc.querySelectorAll('[data-fl-card]')) {
+    for (const el of root.querySelectorAll('[data-fl-card]')) {
       if (active.has(el)) continue;
       el.querySelector(':scope > .fl-badge')?.remove();
       delete el.dataset.flHidden;
@@ -672,56 +883,50 @@ function createFamilyLensUi(host) {
 
   function buildBadge(appid, wide = false) {
     const { info, list } = holderDetails(appid);
-    const copies = info?.copies || 1;
     const lenders = state.lenders[appid];
-    const isFree = info?.isFree === true;
-    const shared = info?.owner !== 0 || (copies > 1 && Array.isArray(lenders) && lenders.length > 0);
+    const label = familyLensBadgeLabel(info, lenders);
+    const hasStatus = !!familyLensBadgeStatus(info);
+    const multiple = !hasStatus && info.copies > 1;
+    const unresolved = multiple && !Array.isArray(lenders);
+    const shared = multiple && !unresolved && (info.owner !== 0 || lenders.length > 0);
+    const avatarLimit = familyLensBadgeAvatarLimit(wide, state.preferences);
     const badge = doc.createElement('div');
-    badge.className = 'fl-badge' + (!isFree && shared && copies > 1 ? ' is-multi' : '') + (wide ? ' fl-badge-row' : '');
+    badge.className = 'fl-badge' + (shared ? ' is-multi' : '') + (wide ? ' fl-badge-row' : '');
     badge.dataset.flAppid = String(appid);
 
     const avatars = doc.createElement('div');
     avatars.className = 'fl-avatars';
-    for (const holder of list.slice(0, 3)) {
-      if (holder.avatar) {
-        const a = doc.createElement('img');
-        a.src = AVATAR_URL(holder.avatar);
-        a.title = holder.name + (holder.isMe ? '（你）' : '');
-        a.referrerPolicy = 'no-referrer';
-        avatars.appendChild(a);
-        continue;
-      }
-      const span = doc.createElement('span');
-      span.className = 'fl-more';
-      span.textContent = holder.isMe ? '我' : (holder.name || '?').slice(0, 1);
-      span.title = holder.name;
-      avatars.appendChild(span);
+    for (const holder of list.slice(0, avatarLimit)) {
+      const avatar = makeAvatar(holder.avatar, holder.accountId,
+        holder.isMe ? '我' : (holder.name || '?').slice(0, 1), 'fl-more');
+      avatar.title = holder.name + (holder.isMe ? '（你）' : '');
+      avatars.appendChild(avatar);
     }
-    if (list.length > 3) {
+    if (list.length > avatarLimit) {
       const more = doc.createElement('span');
       more.className = 'fl-more';
-      more.textContent = '+' + (list.length - 3);
-      more.title = list.slice(3).map((h) => h.name).join('、');
+      more.textContent = '+' + (list.length - avatarLimit);
+      more.title = list.slice(avatarLimit).map((h) => h.name).join('、');
       avatars.appendChild(more);
     }
     badge.appendChild(avatars);
 
     const count = doc.createElement('span');
     count.className = 'fl-count';
-    const unresolved = copies > 1 && !Array.isArray(lenders) && !isFree;
-    count.textContent = isFree ? '免费' : unresolved ? (lenders === null ? '查询失败' : '查询中') : `${shared ? copies : 1} 份`;
-    badge.appendChild(count);
+    count.textContent = label;
+    if (familyLensShouldShowBadgeCount(wide, hasStatus, unresolved, state.preferences)) badge.appendChild(count);
 
-    if (list.length) badge.title = list.map((h) => h.name).join(' / ') + (isFree ? '　免费' : unresolved ? '　持有者待确认' : `　共 ${shared ? copies : 1} 份`);
+    const hint = hasStatus ? label : unresolved ? '持有者待确认' : '共 ' + label;
+    if (list.length) badge.title = list.map((h) => h.name).join(' / ') + (hint ? '　' + hint : '');
     return badge;
   }
 
-  function renderBadges(cards) {
+  function renderBadges(cards, rowsOnly = false) {
     let n = 0;
     for (const { appid, anchor, rect } of cards) {
-      anchor.dataset.flCard = '1';
+      if (!anchor.dataset.flCard) anchor.dataset.flCard = '1';
       const { info, list } = holderDetails(appid);
-      requestFreeStatus(appid);
+      if (!rowsOnly) requestFreeStatus(appid);
       // 自己独占的游戏/软件也标明本人；免费许可不冒充家庭副本。
       const visible = info && (info.canonicalType === 1 || info.canonicalType === 2) && list.length > 0;
       const existing = anchor.querySelector(':scope > .fl-badge');
@@ -731,7 +936,7 @@ function createFamilyLensUi(host) {
       }
       const wide = rect.width >= rect.height * 4;
       const lenderState = state.lenders[appid] === null ? 'failed' : Array.isArray(state.lenders[appid]) ? state.lenders[appid].length : 'pending';
-      const key = `${appid}|${info.copies}|${info.isFree}|${lenderState}|${list.map((h) => h.accountId).join(',')}|${wide ? 'r' : 'c'}`;
+      const key = `${appid}|${info.copies}|${info.isFree}|${info.excludedFromSharing}|${info.isDemo}|${info.freeToPlayTag}|${lenderState}|${list.map(familyLensMemberVisualKey).join(',')}|${wide ? 'r' : 'c'}|${familyLensBadgeAvatarLimit(wide, state.preferences)}|${wide ? state.preferences.listShowCopyCount : state.preferences.cardShowCopyCount}`;
       if (existing && existing.dataset.flKey === key) {
         n++;
         continue;
@@ -743,13 +948,15 @@ function createFamilyLensUi(host) {
       anchor.appendChild(badge);
       n++;
     }
-    state.stats.badges = n;
+    if (!rowsOnly) state.stats.badges = n;
   }
 
   // ---------------------------------------------------------------- 筛选
   function passFilter(appid) {
     if (!state.selectedMembers.length) return true;
-    if (!state.appIndex.has(appid)) return false;
+    if (!state.appIndex.has(appid)) return familyLensKeepNonSteam(
+      state.selectedMembers, state.filterMode, state.data?.me?.accountId,
+    ) && familyLensIsNonSteamId(appid);
     const owners = ownedByIds(appid);
     return state.filterMode === 'intersection'
       ? state.selectedMembers.every((id) => owners.includes(id))
@@ -790,7 +997,9 @@ function createFamilyLensUi(host) {
       if (ids) {
         const original = clone.MatchesImpl;
         clone.MatchesImpl = function (app) {
-          return original.call(this, app) && ids.has(app.appid);
+          return original.call(this, app) && familyLensAllowsAppId(
+            app.appid, ids, state.selectedMembers, state.filterMode, state.data?.me?.accountId,
+          );
         };
         managedNativeFilters.add(clone);
       }
@@ -872,7 +1081,9 @@ function createFamilyLensUi(host) {
     }
     const allowed = allowedApps();
     if (homeAppliedKey === allowed.signature) return;
-    const filtered = homeOriginalIds.filter((id) => allowed.ids.has(id));
+    const filtered = homeOriginalIds.filter((id) => familyLensAllowsAppId(
+      id, allowed.ids, state.selectedMembers, state.filterMode, state.data?.me?.accountId,
+    ));
     if (!sameIds(current, filtered)) {
       collection.SetApps(filtered);
       collection.ClearAppCounts?.();
@@ -896,12 +1107,12 @@ function createFamilyLensUi(host) {
    * Millennium 使用 Steam 原生筛选对象重排。其它宿主退回占位隐藏，
    * 不直接 display:none 破坏 React 虚拟列表。
    */
-  function renderFilter(cards) {
+  function renderFilter(cards, rowsOnly = false) {
     const native = nativeFilterReady;
     let hits = 0;
     for (const { appid, anchor } of cards) {
       const ok = passFilter(appid);
-      anchor.dataset.flCard = '1';
+      if (!anchor.dataset.flCard) anchor.dataset.flCard = '1';
       if (native || ok) {
         hits++;
         if (anchor.dataset.flHidden) {
@@ -911,35 +1122,45 @@ function createFamilyLensUi(host) {
         anchor.dataset.flHidden = '1';
       }
     }
-    state.stats.filterHits = hits;
+    if (!rowsOnly) state.stats.filterHits = hits;
   }
 
   function setFilter(value) {
-    if (value === null) {
-      state.selectedMembers = [];
-    } else {
+    if (value !== null) {
       const id = value === 'me' ? state.data?.me?.accountId : Number(value);
       if (!state.memberIndex.has(id)) return;
-      state.selectedMembers = state.selectedMembers.includes(id)
-        ? state.selectedMembers.filter((x) => x !== id)
-        : [...state.selectedMembers, id];
+      value = id;
     }
+    const next = familyLensNextSelection(state.selectedMembers, state.filterMode, value);
+    state.selectedMembers = next.members;
+    state.filterMode = next.mode;
     syncNativeFilter();
     scheduleRender(true);
     toast(state.selectedMembers.length ? `已筛选 ${state.selectedMembers.length} 位成员 · ${state.filterMode === 'intersection' ? '共同持有' : '总共持有'}` : '已显示全部游戏');
   }
 
   function setFilterMode(mode) {
-    if (mode !== 'union' && mode !== 'intersection') return;
-    state.filterMode = mode;
+    const next = familyLensNextMode(state.selectedMembers, state.filterMode, mode);
+    if (next.mode === state.filterMode && next.members.length === state.selectedMembers.length) return;
+    state.selectedMembers = next.members;
+    state.filterMode = next.mode;
     syncNativeFilter();
     scheduleRender(true);
-    if (state.selectedMembers.length) toast(mode === 'intersection' ? '共同持有：所选成员都拥有' : '总共持有：任一所选成员拥有');
+    toast(!state.selectedMembers.length ? '已显示全部游戏'
+      : state.filterMode === 'intersection' ? '共同持有：所选成员都拥有' : '总共持有：任一所选成员拥有');
   }
 
   // ---------------------------------------------------------------- 顶部成员筛选条
   const BAR_ID = 'fl-bar';
   const MEMBER_TOOLTIP_ID = 'fl-member-tooltip';
+  let mountedHeaderHost = null;
+  let mountedHeaderPosition = null;
+  function releaseHeaderHost() {
+    if (mountedHeaderHost && mountedHeaderPosition !== null &&
+        mountedHeaderHost.style.position === 'relative') mountedHeaderHost.style.position = mountedHeaderPosition;
+    mountedHeaderHost = null;
+    mountedHeaderPosition = null;
+  }
   function hideMemberTooltip() {
     doc.getElementById(MEMBER_TOOLTIP_ID)?.remove();
   }
@@ -949,7 +1170,11 @@ function createFamilyLensUi(host) {
     const tip = doc.createElement('div');
     tip.id = MEMBER_TOOLTIP_ID;
     tip.className = 'fl-member-tooltip';
-    tip.textContent = content;
+    const name = doc.createElement('strong');
+    const split = content.lastIndexOf(' · 拥有 ');
+    name.textContent = split < 0 ? content : content.slice(0, split);
+    tip.appendChild(name);
+    if (split >= 0) tip.appendChild(doc.createTextNode(content.slice(split + 3)));
     doc.body.appendChild(tip);
     const position = familyLensTooltipGeometry(chip.getBoundingClientRect(), {
       width: tip.offsetWidth, height: tip.offsetHeight,
@@ -992,7 +1217,10 @@ function createFamilyLensUi(host) {
     title.textContent = '家庭库透视 · 显示设置';
     const close = doc.createElement('button');
     close.type = 'button';
-    close.textContent = '关闭';
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-label', title.textContent);
+    close.textContent = '×';
+    close.setAttribute('aria-label', '关闭');
     close.addEventListener('click', () => overlay.remove());
     head.append(title, close);
     dialog.appendChild(head);
@@ -1029,44 +1257,90 @@ function createFamilyLensUi(host) {
       field.min = String(min);
       field.max = String(max);
       field.value = String(state.preferences[key]);
-      const value = doc.createElement('span');
-      value.className = 'fl-range-value';
-      value.textContent = `${field.value}${suffix}`;
+      const value = doc.createElement('input');
+      value.type = 'number';
+      value.min = field.min;
+      value.max = field.max;
+      value.step = '1';
+      value.setAttribute('aria-label', label + '（' + suffix + '）');
+      value.title = min + ' – ' + max + ' ' + suffix;
+      const unit = doc.createElement('span');
+      unit.className = 'fl-range-unit';
+      unit.textContent = suffix;
+      const syncValue = () => {
+        field.style.setProperty('--fill', ((Number(field.value) - min) / (max - min) * 100) + '%');
+        value.value = field.value;
+      };
+      syncValue();
       field.addEventListener('input', () => {
-        value.textContent = `${field.value}${suffix}`;
+        syncValue();
         updatePreferences({ [key]: Number(field.value) });
       });
-      control.append(field, value);
+      // 等输入完成再限幅，允许从空白逐位输入 65、100 等数值。
+      value.addEventListener('focus', () => value.select());
+      value.addEventListener('blur', () => {
+        if (Number.isFinite(value.valueAsNumber)) {
+          field.value = String(Math.max(min, Math.min(max, Math.round(value.valueAsNumber))));
+          if (Number(field.value) !== state.preferences[key]) updatePreferences({ [key]: Number(field.value) });
+        }
+        syncValue();
+      });
+      value.addEventListener('keydown', (ev) => {
+        ev.stopPropagation();
+        if (ev.key === 'Escape') syncValue();
+        if (ev.key === 'Enter' || ev.key === 'Escape') {
+          ev.preventDefault();
+          value.blur();
+        }
+      });
+      control.append(field, value, unit);
       row.append(caption, control);
       dialog.appendChild(row);
-      return field;
+      return (disabled) => { field.disabled = value.disabled = disabled; };
     };
 
-    select('详情面板位置', 'placement', [
-      ['follow', '随封面滚动'], ['sticky', '右上角 · 滚动吸附'],
+    const section = (label) => {
+      const heading = doc.createElement('h4');
+      heading.textContent = label;
+      dialog.appendChild(heading);
+    };
+    const toggle = (label, key) => {
+      const row = doc.createElement('div');
+      row.className = 'fl-settings-row';
+      const caption = doc.createElement('span');
+      caption.textContent = label;
+      const control = doc.createElement('label');
+      const input = doc.createElement('input');
+      input.type = 'checkbox';
+      input.setAttribute('aria-label', label);
+      input.checked = state.preferences[key];
+      input.addEventListener('change', () => updatePreferences({ [key]: input.checked }));
+      control.appendChild(input);
+      row.append(caption, control);
+      dialog.appendChild(row);
+    };
+    section('详情面板');
+    const placementField = select('详情面板位置', 'placement', [
+      ['follow', '随封面滚动'], ['sticky', '常驻于详情页'],
       ['hidden', '不显示详情面板'],
     ]);
-    select('面板密度', 'density', [['standard', '标准'], ['compact', '紧凑']]);
-    const verticalField = range('垂直偏移', 'verticalInset', 0, 240, 'px');
-    const horizontalField = range('水平偏移', 'horizontalInset', 0, 200, 'px');
+    const disableVertical = range('垂直偏移', 'verticalInset', 0, 240, 'px');
+    const disableHorizontal = range('水平偏移', 'horizontalInset', 0, 200, 'px');
+    const disableGap = range('吸附间距', 'stickyGap', 0, 100, 'px');
     range('背景不透明度', 'opacity', 65, 100, '%');
-    const avatarRow = doc.createElement('div');
-    avatarRow.className = 'fl-settings-row';
-    const avatarCaption = doc.createElement('span');
-    avatarCaption.textContent = '成员头像';
-    const avatarLabel = doc.createElement('label');
-    const avatarCheck = doc.createElement('input');
-    avatarCheck.type = 'checkbox';
-    avatarCheck.checked = state.preferences.showAvatars;
-    avatarCheck.addEventListener('change', () => updatePreferences({ showAvatars: avatarCheck.checked }));
-    avatarLabel.append(avatarCheck, doc.createTextNode('显示'));
-    avatarRow.append(avatarCaption, avatarLabel);
-    dialog.appendChild(avatarRow);
+    toggle('显示成员头像', 'showAvatars');
+    section('左侧游戏列表');
+    toggle('显示列表副本数', 'listShowCopyCount');
+    range('左侧列表最多显示头像', 'listAvatarLimit', 1, 5, '个');
+    section('游戏卡片');
+    toggle('显示卡片副本数', 'cardShowCopyCount');
+    range('游戏卡片最多显示头像', 'cardAvatarLimit', 1, 5, '个');
 
+    const footer = doc.createElement('div');
+    footer.className = 'fl-settings-footer';
     const note = doc.createElement('p');
     note.className = 'fl-settings-note';
-    note.textContent = '设置仅保存在当前 Steam 账号的本机客户端。0px 对齐右上角；垂直偏移增加向下，水平偏移增加向左。吸附模式随封面移动，滚动后停在顶栏下方。';
-    dialog.appendChild(note);
+    note.textContent = '设置自动保存到本机当前 Steam 账号。超出头像上限的成员以 +N 表示，副本数仍按实际份数显示。';
     const reset = doc.createElement('button');
     reset.type = 'button';
     reset.textContent = '恢复默认';
@@ -1075,15 +1349,17 @@ function createFamilyLensUi(host) {
       overlay.remove();
       openSettings();
     });
-    dialog.appendChild(reset);
+    footer.append(note, reset);
+    dialog.appendChild(footer);
     doc.body.appendChild(overlay);
     close.focus();
-    verticalField.disabled = state.preferences.placement === 'hidden';
-    horizontalField.disabled = state.preferences.placement === 'hidden';
-    dialog.querySelector('select').addEventListener('change', (ev) => {
-      verticalField.disabled = ev.target.value === 'hidden';
-      horizontalField.disabled = ev.target.value === 'hidden';
-    });
+    const syncPlacement = () => {
+      disableVertical(placementField.value === 'hidden');
+      disableHorizontal(placementField.value === 'hidden');
+      disableGap(placementField.value !== 'sticky');
+    };
+    syncPlacement();
+    placementField.addEventListener('change', syncPlacement);
   }
 
   function renderBar() {
@@ -1094,17 +1370,27 @@ function createFamilyLensUi(host) {
     if (!isLibraryVisible() || members.length <= 1) {
       hideMemberTooltip();
       if (bar) bar.style.display = 'none';
+      releaseHeaderHost();
       return;
     }
-    const headerHost = doc.querySelector('.TopBar .SuperNavBar .SuperNav');
+    const header = familyLensFindHeaderHost(doc);
+    const headerHost = header?.element || null;
     const mount = headerHost || doc.body;
     if (!bar) {
       bar = doc.createElement('div');
       bar.id = BAR_ID;
       bar.className = 'fl-bar';
     }
+    if (mountedHeaderHost !== headerHost) releaseHeaderHost();
+    if (headerHost && win.getComputedStyle(headerHost).position === 'static') {
+      mountedHeaderPosition = headerHost.style.position;
+      headerHost.style.position = 'relative';
+    }
+    mountedHeaderHost = headerHost;
     if (bar.parentElement !== mount) mount.appendChild(bar);
     bar.classList.toggle('fl-header', !!headerHost);
+    bar.classList.toggle('fl-header-topbar', header?.kind === 'topbar');
+    bar.dataset.flMount = header?.selector || 'body-fallback';
     bar.style.display = '';
     bar.classList.remove('fl-collapsed');
     const { counts, freebies, unverified } = ownedCounts();
@@ -1113,7 +1399,7 @@ function createFamilyLensUi(host) {
      * 签名里不带计数的话这条就永远停在第一次渲染的旧数字上。
      */
     const sig =
-      members.map((m) => m.accountId).join(',') +
+      members.map(familyLensMemberVisualKey).join(',') +
       '|' +
       selectionKey() +
       '|' +
@@ -1141,16 +1427,7 @@ function createFamilyLensUi(host) {
       const chip = doc.createElement('button');
       chip.className = 'fl-chip' + extraClass + (state.selectedMembers.includes(value) ? ' fl-on' : '');
       chip.title = label;
-      if (avatar) {
-        const img = doc.createElement('img');
-        img.src = AVATAR_URL(avatar);
-        img.referrerPolicy = 'no-referrer';
-        img.draggable = false;
-        chip.appendChild(img);
-      } else {
-        chip.textContent = label.slice(0, 1);
-        chip.style.fontSize = '11px';
-      }
+      chip.appendChild(makeAvatar(avatar, value, label.slice(0, 1), 'fl-avatar-initial'));
       chip.addEventListener('click', (ev) => {
         ev.stopPropagation();
         setFilter(value);
@@ -1169,18 +1446,17 @@ function createFamilyLensUi(host) {
     coverButton(all);
     bar.appendChild(all);
 
-    for (const [mode, label] of [['intersection', '共同持有'], ['union', '总共持有']]) {
-      const button = doc.createElement('button');
-      button.className = 'fl-mode' + (state.filterMode === mode ? ' fl-on' : '');
-      button.textContent = label;
-      button.title = mode === 'intersection' ? '所选成员都拥有（交集）' : '任一所选成员拥有（并集）';
-      button.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        setFilterMode(mode);
-      }, true);
-      coverButton(button);
-      bar.appendChild(button);
-    }
+    const intersection = doc.createElement('button');
+    intersection.className = 'fl-mode' + (state.selectedMembers.length && state.filterMode === 'intersection' ? ' fl-on' : '');
+    intersection.textContent = '共同持有';
+    intersection.title = '交集：所有已选成员都拥有；再次点击返回总共持有（并集）';
+    intersection.disabled = !state.selectedMembers.length;
+    intersection.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      setFilterMode('intersection');
+    }, true);
+    coverButton(intersection);
+    bar.appendChild(intersection);
 
     for (const m of members) {
       const label = (m.nickname || m.name || `账号 ${m.accountId}`) + (m.isMe ? '（你）' : '');
@@ -1208,7 +1484,16 @@ function createFamilyLensUi(host) {
     const settings = doc.createElement('button');
     settings.className = 'fl-settings-button';
     settings.type = 'button';
-    settings.textContent = '⚙';
+    const icon = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    icon.setAttribute('viewBox', '0 0 24 24');
+    icon.setAttribute('aria-hidden', 'true');
+    const gear = doc.createElementNS(icon.namespaceURI, 'path');
+    gear.setAttribute('fill', 'currentColor');
+    gear.setAttribute('fill-rule', 'evenodd');
+    gear.setAttribute('d', 'M10 2h4l.6 2.5 2 .9 2.3-1.3 2.8 2.8-1.3 2.3.8 2 2.3.5v3.5l-2.5.6-.8 1.9 1.2 2.1-2.8 2.7-2.1-1.2-2 .8-.5 2.2h-4l-.6-2.4-2-.8-2.2 1.2-2.7-2.8 1.2-2.2-.8-2-2.3-.5v-3.6l2.5-.6.8-2-1.2-2.2 2.8-2.7 2.1 1.2 2-.8z M12 8.6a4.5 4.5 0 1 0 0 9 4.5 4.5 0 1 0 0-9');
+    gear.setAttribute('transform', 'translate(1 0) scale(.91)');
+    icon.appendChild(gear);
+    settings.appendChild(icon);
     settings.title = '家庭库透视显示设置';
     settings.setAttribute('aria-label', '家庭库透视显示设置');
     settings.addEventListener('click', (ev) => { ev.stopPropagation(); openSettings(); }, true);
@@ -1222,48 +1507,37 @@ function createFamilyLensUi(host) {
   let panelTrackingFrame = null;
   let topBarNode = null;
   let urlBarNode = null;
+  let detailViewport = null;
+
+  function findDetailViewport(hero) {
+    for (let node = hero.parentElement; node && node !== doc.body; node = node.parentElement) {
+      if (/^(auto|scroll|overlay)$/.test(win.getComputedStyle(node).overflowY) &&
+          node.scrollHeight > node.clientHeight) return node;
+    }
+    return null;
+  }
 
   function stopPanelTracking() {
     panelHero = null;
+    detailViewport = null;
     if (panelTrackingFrame !== null) win.cancelAnimationFrame(panelTrackingFrame);
     panelTrackingFrame = null;
-  }
-
-  function detailOcclusionBottom(heroRect, topBarBottom, panelWidth) {
-    // Steam 的游戏详情操作栏在滚动后会贴在主顶栏下方；只看 .TopBar 会把面板放到它背后。
-    const x = Math.min(win.innerWidth - 24, Math.max(24,
-      heroRect.right - state.preferences.horizontalInset - panelWidth / 2));
-    const y = Math.min(win.innerHeight - 1, Math.max(0, topBarBottom + 24));
-    let found = topBarBottom;
-    for (const layer of doc.elementsFromPoint?.(x, y) || []) {
-      if (layer.closest?.('#fl-panel,#fl-bar,#fl-settings-overlay')) continue;
-      let node = layer;
-      for (let i = 0; i < 12 && node && node !== doc.body; i++, node = node.parentElement) {
-        const style = win.getComputedStyle(node);
-        if (style.position !== 'sticky' && style.position !== 'fixed') continue;
-        const rect = node.getBoundingClientRect();
-        if (rect.top >= topBarBottom - 16 && rect.bottom <= topBarBottom + 170 &&
-            rect.height >= 30 && rect.width >= 200) {
-          found = Math.max(found, rect.bottom);
-        }
-      }
-    }
-    // Steam 可能以 transform 而非 sticky 定位操作栏；只有封面底部接近顶栏时才保留安全区。
-    return found > topBarBottom ? found
-      : heroRect.bottom <= topBarBottom + 64 ? topBarBottom + 64 : topBarBottom;
   }
 
   function syncPanelPosition() {
     const panel = doc.getElementById(PANEL_ID);
     if (!panel || !panelHero || !doc.contains(panelHero)) return;
     const heroRect = panelHero.getBoundingClientRect();
-    if (!topBarNode || !doc.contains(topBarNode)) topBarNode = doc.querySelector('.TopBar');
+    if (!topBarNode || !doc.contains(topBarNode)) topBarNode = doc.querySelector('.TopBar') || mountedHeaderHost;
     if (!urlBarNode || !doc.contains(urlBarNode)) urlBarNode = doc.querySelector('.URLBarReplacement');
     const headerBottom = Math.max(
+      detailViewport?.getBoundingClientRect().top || 0,
       topBarNode?.getBoundingClientRect().bottom || 0,
       urlBarNode?.getBoundingClientRect().bottom || 0,
+      mountedHeaderHost ? doc.getElementById(BAR_ID)?.getBoundingClientRect().bottom || 0 : 0,
     );
-    const occlusionBottom = detailOcclusionBottom(heroRect, headerBottom, panel.offsetWidth);
+    const occlusionBottom = state.preferences.placement === 'sticky' && heroRect.bottom <= headerBottom + 3
+      ? familyLensActionBarBottom(detailViewport, heroRect, headerBottom, win) : headerBottom;
     const geometry = familyLensPanelGeometry(heroRect, {
       width: win.innerWidth, height: win.innerHeight, headerBottom, occlusionBottom,
     }, panel.offsetHeight, state.preferences);
@@ -1295,21 +1569,23 @@ function createFamilyLensUi(host) {
   }
 
   function currentDetailHero() {
-    const fromHash = /\/library\/app\/(\d+)/.exec(win.location.hash || '');
-    /*
-     * Steam 当前版本的库详情页不会写入 hash。不能再用任意 logo / 封面兜底：
-     * 收藏夹和库主页也会预加载第一款游戏的这些资源。只有可见的大 hero 与
-     * 同 app 的详情竖图同时存在，才是实际打开的游戏详情页。
-     */
-    for (const hero of doc.querySelectorAll('img[src*="library_hero"]')) {
+    const routeId = familyLensDetailRoute(host.getLibraryPath?.(), win.location.hash);
+    if (routeId === 0) return null;
+    const container = familyLensDetailContainer(doc, win, routeId, nativeFilterStore?.currentGameListSelection?.nAppId);
+    if (container) return container;
+    // 新版详情页可能没有竖图。用当前页面与横幅的 appid 交叉确认，避开切换时残留的旧图。
+    for (const hero of doc.querySelectorAll('img[src*="library_hero"]:not([src*="library_hero_blur"])')) {
       const src = hero.currentSrc || hero.src || '';
       const match = APPID_IN_SRC.exec(src);
       if (!match) continue;
       const rect = hero.getBoundingClientRect();
       if (rect.width < 460 || rect.height < 180 || win.getComputedStyle(hero).visibility === 'hidden') continue;
       const appid = Number(match[1]);
-      if (fromHash && Number(fromHash[1]) !== appid) continue;
-      if (fromHash) return { appid, hero };
+      if (routeId) {
+        if (appid !== routeId) continue;
+        return { appid, hero };
+      }
+      // 老客户端无路由时继续要求同一游戏的竖图，防止把主页预加载图当成详情。
       const hasPortrait = [...doc.querySelectorAll(`img[src*="/assets/${appid}/"]`)].some((img) => {
         const portraitSrc = img.currentSrc || img.src || '';
         const standard = portraitSrc.includes('library_600x900');
@@ -1355,12 +1631,12 @@ function createFamilyLensUi(host) {
       panel.className = 'fl-panel';
     }
     if (panel.parentElement !== doc.body) doc.body.appendChild(panel);
-    panel.classList.toggle('fl-compact', state.preferences.density === 'compact');
     panel.classList.toggle('fl-no-avatars', !state.preferences.showAvatars);
+    if (panelHero !== detail.hero || !detailViewport?.isConnected) detailViewport = findDetailViewport(detail.hero);
     panelHero = detail.hero;
     schedulePanelPosition();
     const lenderState = Array.isArray(state.lenders[appid]) ? `known:${state.lenders[appid].length}` : state.lenders[appid] === null ? 'failed' : 'pending';
-    const sig = `${appid}|${info.copies}|${info.isFree}|${info.excludedFromSharing}|${lenderState}|${list.map((h) => h.accountId).join(',')}`;
+    const sig = `${appid}|${info.copies}|${info.isFree}|${info.excludedFromSharing}|${info.isDemo}|${info.freeToPlayTag}|${lenderState}|${list.map(familyLensMemberVisualKey).join(',')}`;
     if (panel.dataset.flSig === sig) return;
     panel.dataset.flSig = sig;
     panel.textContent = '';
@@ -1372,16 +1648,19 @@ function createFamilyLensUi(host) {
     const hasLenders = lendersKnown && rawLenders.length > 0;
     const noLender = lendersKnown && !hasLenders && info.owner === 0 && info.copies > 1;
     const isFree = info.isFree === true;
+    const excluded = info.excludedFromSharing === true;
     const visibleCopies = info.owner === 0 && noLender ? 1 : info.copies;
 
     const h = doc.createElement('h4');
-    h.textContent = isFree ? '免费游戏或软件' : `家庭库中共有 ${visibleCopies} 份`;
+    h.textContent = info.isDemo ? '试玩版（Demo）' : excluded ? '家庭库持有情况' : isFree ? '免费游戏或软件' : `家庭库中共有 ${visibleCopies} 份`;
     panel.appendChild(h);
 
     const sub = doc.createElement('div');
     sub.className = 'fl-sub';
-    sub.textContent = isFree
-      ? '此游戏/软件为免费项目，不支持家庭共享'
+    sub.textContent = info.isDemo ? '以下仅列出试玩版持有者，拥有试玩版不代表拥有正式版' : excluded
+      ? list.length ? `目前可确认 ${list.length} 位成员持有` : '暂未确认持有成员'
+      : isFree
+      ? '免费许可不计入家庭共享副本数'
       : info.copies > 1 && !lendersKnown
         ? lenderState === 'failed' ? '持有者查询失败；目前仅显示已知来源' : '持有者查询中；目前仅显示已知来源'
       : list.length
@@ -1391,28 +1670,18 @@ function createFamilyLensUi(host) {
           : '家庭共享来源';
     panel.appendChild(sub);
 
-    if (!isFree && info.excludedFromSharing === true) {
+    if (excluded) {
       const notice = doc.createElement('div');
       notice.className = 'fl-restrict';
-      notice.textContent = '此游戏/软件为付费项目，且不支持家庭共享';
+      notice.textContent = info.isDemo ? '此试玩版不支持家庭共享' : '此游戏/软件不支持家庭共享，其他成员的持有情况可能无法显示';
       panel.appendChild(notice);
     }
 
     for (const holder of list) {
       const row = doc.createElement('div');
       row.className = 'fl-holder';
-      if (holder.avatar) {
-        const img = doc.createElement('img');
-        img.src = AVATAR_URL(holder.avatar);
-        img.referrerPolicy = 'no-referrer';
-        row.appendChild(img);
-      } else {
-        const span = doc.createElement('span');
-        span.style.cssText =
-          'width:22px;height:22px;border-radius:50%;background:#3d5a80;display:flex;align-items:center;justify-content:center;font-size:10px';
-        span.textContent = holder.isMe ? '我' : (holder.name || '?').slice(0, 1);
-        row.appendChild(span);
-      }
+      row.appendChild(makeAvatar(holder.avatar, holder.accountId,
+        holder.isMe ? '我' : (holder.name || '?').slice(0, 1), 'fl-initial'));
       const label = doc.createElement('span');
       label.textContent = holder.name + (holder.isMe ? '（你）' : '');
       row.appendChild(label);
@@ -1467,19 +1736,22 @@ function createFamilyLensUi(host) {
 
     const group = doc.createElement('div');
     group.className = NATIVE_CLS;
-    group.style.cssText = 'display:flex;flex-direction:column;min-width:104px;';
 
     const title = doc.createElement('div');
     title.textContent = '家庭成员';
-    title.style.cssText = 'font-size:11px;color:#8f98a0;letter-spacing:.4px;margin-bottom:5px;';
+    title.className = 'fl-native-label';
     group.appendChild(title);
 
     const modes = doc.createElement('div');
-    modes.style.cssText = 'display:flex;gap:3px;margin-bottom:5px;';
-    for (const [mode, label] of [['intersection', '共同持有'], ['union', '总共持有']]) {
+    modes.style.cssText = 'display:flex;flex-wrap:wrap;gap:3px;margin-bottom:5px;max-width:165px;';
+    for (const [mode, label] of [['all', '全部'], ['intersection', '共同持有']]) {
       const button = doc.createElement('button');
-      button.className = 'fl-mode' + (state.filterMode === mode ? ' fl-on' : '');
+      button.className = 'fl-mode' + ((mode === 'all' ? !state.selectedMembers.length
+        : state.selectedMembers.length && state.filterMode === 'intersection') ? ' fl-on' : '');
       button.textContent = label;
+      button.title = mode === 'all' ? '显示全部并清除成员选择' :
+        '交集：所有已选成员都拥有；再次点击返回总共持有（并集）';
+      button.disabled = mode !== 'all' && !state.selectedMembers.length;
       button.addEventListener('click', (ev) => {
         ev.stopPropagation();
         ev.preventDefault();
@@ -1494,31 +1766,16 @@ function createFamilyLensUi(host) {
 
     for (const m of members) {
       const active = state.selectedMembers.includes(m.accountId);
-      const row = doc.createElement('div');
+      const row = doc.createElement('button');
+      row.type = 'button';
       row.dataset.flAccount = String(m.accountId);
-      row.style.cssText =
-        'display:flex;align-items:center;gap:7px;padding:2px 6px 2px 4px;border-radius:3px;cursor:pointer;' +
-        'font-size:12px;line-height:20px;color:' +
-        (active ? '#fff' : '#c7d5e0') +
-        ';background:' +
-        (active ? 'rgba(102,192,244,.20)' : 'transparent') +
-        ';';
-
+      row.className = 'fl-person' + (active ? ' fl-on' : '');
+      row.setAttribute('aria-pressed', String(active));
       const box = doc.createElement('span');
-      box.style.cssText =
-        'width:13px;height:13px;flex:0 0 13px;border-radius:2px;border:1px solid ' +
-        (active ? '#66c0f4' : '#5a6b7a') +
-        ';background:' +
-        (active ? '#66c0f4' : 'transparent') +
-        ';display:flex;align-items:center;justify-content:center;font-size:10px;color:#0e141b;';
+      box.className = 'fl-box';
       if (active) box.textContent = '✓';
       row.appendChild(box);
-
-      const av = doc.createElement('img');
-      av.src = AVATAR_URL(m.avatar);
-      av.referrerPolicy = 'no-referrer';
-      av.style.cssText = 'width:17px;height:17px;border-radius:50%;background:#2a3f5a;flex:0 0 17px;';
-      row.appendChild(av);
+      row.appendChild(makeAvatar(m.avatar, m.accountId, m.isMe ? '我' : (m.name || '?').slice(0, 1), 'fl-initial'));
 
       const nm = doc.createElement('span');
       nm.textContent = (m.nickname || m.name || `账号 ${m.accountId}`) + (m.isMe ? '（你）' : '');
@@ -1535,12 +1792,6 @@ function createFamilyLensUi(host) {
         (freeCount ? `（另有 ${freeCount} 个免费游戏/附加内容未计入）` : '');
       row.appendChild(cnt);
 
-      row.addEventListener('mouseenter', () => {
-        if (!state.selectedMembers.includes(m.accountId)) row.style.background = 'rgba(255,255,255,.06)';
-      });
-      row.addEventListener('mouseleave', () => {
-        if (!state.selectedMembers.includes(m.accountId)) row.style.background = 'transparent';
-      });
       row.addEventListener('click', (ev) => {
         ev.stopPropagation();
         ev.preventDefault();
@@ -1560,7 +1811,7 @@ function createFamilyLensUi(host) {
     const { counts: nativeCounts, freebies: nativeFree } = ownedCounts();
     // 同筛选条：计数变化也要触发重建，否则数字停在旧值
     const sig =
-      (state.data.members || []).map((m) => m.accountId).join(',') +
+      (state.data.members || []).map(familyLensMemberVisualKey).join(',') +
       '|' +
       selectionKey() +
       '|' +
@@ -1653,6 +1904,27 @@ function createFamilyLensUi(host) {
     }, wait);
   }
 
+  // 列表复用行的速度快于全页刷新。每帧只处理一次列表，不为路过的游戏发起详情请求。
+  let rowFrame = null;
+  let rowSettle = null;
+  const pendingLists = new Set();
+  function scheduleRows(list) {
+    if (disposed || !state.data) return;
+    pendingLists.add(list);
+    if (rowFrame !== null) return;
+    rowFrame = win.requestAnimationFrame(() => {
+      rowFrame = null;
+      for (const root of pendingLists) {
+        pendingLists.delete(root);
+        if (disposed || !root.isConnected) continue;
+        const rows = findCards(root);
+        cleanStaleCards(rows, root);
+        renderBadges(rows, true);
+        renderFilter(rows, true);
+      }
+    });
+  }
+
   // 忽略插件自己的节点写入，避免角标/面板更新反过来触发全页扫描。
   const ownSelector = '#fl-bar,#fl-panel,#fl-member-tooltip,#fl-settings-overlay,#fl-toast,#fl-style,.fl-badge,.fl-native-group';
   const isOwnMutation = (mutation) => {
@@ -1662,14 +1934,48 @@ function createFamilyLensUi(host) {
     return nodes.length > 0 && nodes.every((node) => node.nodeType === 1 && node.matches?.(ownSelector));
   };
   const observer = new win.MutationObserver((mutations) => {
-    if (mutations.some((mutation) => !isOwnMutation(mutation))) scheduleRender();
+    for (const mutation of mutations) {
+      // React 清空仍在使用的游戏行时，可能只移除插件角标。自身替换或清理不触发补挂。
+      if (mutation.type === 'childList' && mutation.target.dataset?.flCard &&
+          [...mutation.removedNodes].some(node => node.matches?.('.fl-badge')) &&
+          !mutation.target.querySelector(':scope > .fl-badge')) {
+        const root = mutation.target.closest(libraryListSelector);
+        if (root) scheduleRows(root);
+      }
+      if (isOwnMutation(mutation)) continue;
+      const list = mutation.target.closest?.(libraryListSelector);
+      if (list) scheduleRows(list);
+      else if (mutation.type === 'childList') {
+        for (const node of mutation.addedNodes) {
+          if (node.nodeType !== 1) continue;
+          const addedList = node.matches(libraryListSelector) ? node : node.querySelector(libraryListSelector);
+          if (addedList) scheduleRows(addedList);
+        }
+      }
+      if (mutation.attributeName !== 'src' || list) scheduleRender();
+    }
   });
-  observer.observe(doc.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
+  observer.observe(doc.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'src'] });
   // 定时器只是兜底（React 复用 DOM 却没触发 mutation 的情况），
   // 结构变化有 MutationObserver 兜着，所以这里可以放得比较宽，省掉空闲时的渲染。
   const tick = setInterval(() => scheduleRender(), 8000);
   const onNavigation = () => { hideMemberTooltip(); scheduleRender(true); };
-  const onScroll = () => { hideMemberTooltip(); schedulePanelPosition(); scheduleRender(); };
+  const onScroll = (event) => {
+    hideMemberTooltip();
+    const list = event.target?.closest?.(libraryListSelector);
+    if (list) {
+      scheduleRows(list);
+      clearTimeout(rowSettle);
+      rowSettle = setTimeout(() => {
+        rowSettle = null;
+        scheduleRows(list);
+        scheduleRender();
+      }, 100);
+      return;
+    }
+    schedulePanelPosition();
+    scheduleRender();
+  };
   win.addEventListener('hashchange', onNavigation);
   win.addEventListener('resize', onNavigation);
   doc.addEventListener('scroll', onScroll, true);
@@ -1746,6 +2052,7 @@ function createFamilyLensUi(host) {
         })(),
         stats: { ...state.stats, selectedMembers: [...state.selectedMembers], filterMode: state.filterMode, nativeFilter: nativeFilterReady },
         barPresent: !!doc.getElementById(BAR_ID),
+        barMount: doc.getElementById(BAR_ID)?.dataset.flMount || null,
       };
     },
     dispose: () => {
@@ -1753,12 +2060,16 @@ function createFamilyLensUi(host) {
       disposed = true;
       freeQueue.length = 0;
       observer.disconnect();
+      clearTimeout(rowSettle);
+      if (rowFrame !== null) win.cancelAnimationFrame(rowFrame);
+      pendingLists.clear();
       clearInterval(tick);
       clearTimeout(timer);
       if (frame !== null) win.cancelAnimationFrame(frame);
       clearTimeout(toastTimer);
       stopPanelTracking();
       hideMemberTooltip();
+      releaseHeaderHost();
       win.removeEventListener('hashchange', onNavigation);
       win.removeEventListener('resize', onNavigation);
       doc.removeEventListener('scroll', onScroll, true);

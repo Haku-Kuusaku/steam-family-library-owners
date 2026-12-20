@@ -7,10 +7,10 @@
 | 数据 | 作用 |
 | --- | --- |
 | 当前登录账号、家庭成员 ID、昵称及头像信息 | 标注持有者、显示成员筛选按钮 |
-| Steam 库中的应用 ID、类型、持有者、份数及家庭出借者 | 计算列表角标、详情面板和成员筛选 |
+| Steam 库中的应用 ID、类型、免费标记、免费游玩标签、共享限制、持有者、份数及家庭出借者 | 计算列表角标、详情面板和成员筛选 |
 | Steam 应用详情中的免费、不可共享等标志 | 区分说明文案，避免把免费许可数当作可借副本 |
 
-这些数据来自当前 Steam 客户端可见的内部 store/API，例如 `appStore`、`friendStore` 和 `SteamClient.FamilySharing`。头像资源可能由 Steam 的 CDN 加载。Steam 内部 API 自身的网络行为不受本插件控制。
+这些数据来自当前 Steam 客户端可见的内部 store/API，例如 `appStore`、`friendStore` 和 `SteamClient.FamilySharing`。插件读取当前库页面路径以识别详情页。头像优先从 Steam CDN 或客户端缓存加载，加载失败时尝试本机 Steam 头像缓存。Steam 内部 API 自身的网络行为不受本插件控制。
 
 ## 写入与传输
 

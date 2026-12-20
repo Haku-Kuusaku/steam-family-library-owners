@@ -26,7 +26,7 @@ export type Member = {
   isMe: boolean;
 };
 
-export type AppInfo = { owner: number; copies: number; canonicalType: number; isFree: boolean | null; excludedFromSharing: boolean | null };
+export type AppInfo = { owner: number; copies: number; canonicalType: number; isDemo: boolean; freeToPlayTag: boolean; isFree: boolean | null; excludedFromSharing: boolean | null };
 
 // ---------------------------------------------------------------- 主窗口定位
 
@@ -49,22 +49,27 @@ export function findMainDocument(): Document | null {
 // ---------------------------------------------------------------- 数据读取
 
 function personaOf(accountId: number): Omit<Member, 'isMe'> {
-  const cache = steam.friendStore?.m_mapPlayerCache;
-  let v: any = null;
-  try {
-    v = cache?.get?.(accountId);
-    if (v && typeof v.toJS === 'function') v = v.toJS();
-  } catch (e) {
-    /* 忽略 */
+  const steamId = (BigInt(accountId) + ACCOUNT_BASE).toString();
+  // 库窗口的 friendStore 是包装层，GetPlayer 位于其底层好友对象。
+  const library = steam.friendStore;
+  const stores = new Set([library, steam.g_FriendsUIApp?.FriendStore, library?.m_FriendsUIFriendStore]);
+  let name = '', nickname = '', avatar = '';
+  for (const store of stores) {
+    if (!store) continue;
+    try {
+      const player = store.GetFriendState?.(accountId) ?? store.GetPlayer?.(accountId) ??
+        store.m_mapPlayerCache?.get?.(accountId);
+      // 读取 persona 会让 Steam 按需加载尚未缓存的资料。
+      const persona = player?.persona ?? player?.m_persona;
+      nickname ||= player?.nickname || player?.m_strNickname || '';
+      name ||= persona?.m_strPlayerName || '';
+      avatar ||= persona?.m_strAvatarHash || persona?.avatar_url_medium || player?.m_strAvatarHash || '';
+      if (name && avatar) break;
+    } catch {
+      // 刚登录时库的包装层可能尚未初始化，继续尝试好友对象。
+    }
   }
-  const p = v?.m_persona ?? {};
-  return {
-    accountId,
-    steamId: (BigInt(accountId) + ACCOUNT_BASE).toString(),
-    name: p.m_strPlayerName || `账号 ${accountId}`,
-    nickname: v?.m_strNickname || '',
-    avatar: p.m_strAvatarHash || '',
-  };
+  return { accountId, steamId, name, nickname, avatar };
 }
 
 /** 当前登录账号（从 loginStore 的登录用户头像路径里解析 SteamID64）。 */
@@ -76,7 +81,7 @@ export function readMe(): { accountId: number; name: string; avatar: string } | 
     if (!m) return null;
     const accountId = Number(BigInt(m[1]) - ACCOUNT_BASE);
     const persona = personaOf(accountId);
-    return { accountId, name: persona.name || cur.personaName || '', avatar: persona.avatar };
+    return { accountId, name: persona.name || cur.personaName || '', avatar: persona.avatar || cur.avatarUrl || '' };
   } catch (e) {
     return null;
   }
@@ -113,10 +118,13 @@ export function readMembers(): Member[] {
   const me = readMe();
   const members: Member[] = ids
     .filter((id) => !standalone.has(id))
-    .map((id) => ({ ...personaOf(id), isMe: false }));
+    .map((id) => ({ ...personaOf(Number(id)), isMe: false }));
   const mine = me ? members.find((m) => m.accountId === me.accountId) : null;
-  if (mine) mine.isMe = true;
-  else if (me) members.push({ ...personaOf(me.accountId), isMe: true });
+  if (mine) {
+    mine.isMe = true;
+    if (!mine.name) mine.name = me?.name || '';
+    if (!mine.avatar) mine.avatar = me?.avatar || '';
+  } else if (me) members.push({ ...personaOf(me.accountId), ...me, isMe: true });
   return members;
 }
 
@@ -128,7 +136,10 @@ export function readApps(): Map<number, AppInfo> {
       owner: a.owner_account_id || 0,
       copies: a.number_of_copies || 1,
       // 用于界面端统计：游戏与软件计入，专服和原声可被排除。
-      canonicalType: a.canonicalAppType || a.app_type || 1,
+      // canonicalAppType 将 Demo 合并到游戏，必须单独保留原始类型。
+      canonicalType: a.canonicalAppType || (a.app_type === 8 ? 1 : a.app_type) || 1,
+      isDemo: a.app_type === 8,
+      freeToPlayTag: a.BHasStoreTag?.(113) ?? a.store_tag?.includes?.(113) ?? false,
       isFree: steam.appDetailsStore?.m_mapAppData?.get?.(a.appid)?.details?.bIsFreeApp ?? null,
       excludedFromSharing: steam.appDetailsStore?.m_mapAppData?.get?.(a.appid)?.details?.bIsExcludedFromSharing ?? null,
     });
@@ -162,7 +173,7 @@ function buildSnapshot() {
     me: readMe(),
     members: readMembers(),
     // 成员计数不能在这里按 owner 预聚合：多份游戏必须以 GetAvailableLenders 的实际持有者为准。
-    apps: [...appMap.entries()].map(([id, v]) => [id, v.owner, v.copies, v.canonicalType, v.isFree, v.excludedFromSharing]),
+    apps: [...appMap.entries()].map(([id, v]) => [id, v.owner, v.copies, v.canonicalType, v.isFree, v.excludedFromSharing, v.isDemo, v.freeToPlayTag]),
     nativeCollections: [],
     appCount: appMap.size,
     familyAppCount,
@@ -209,6 +220,7 @@ function installUi(): boolean {
       doc,
       win: doc.defaultView,
       nativeFilterStore: steam.uiStore,
+      getLibraryPath: () => steam.tempNavStore?.m_locationPathname,
       // 库主页「所有游戏」陈列架实际绑定 type-games，和 allGamesCollection 不是同一个对象。
       getNativeHomeCollection: () => steam.collectionStore?.GetCollection?.('type-games'),
       requestFreeStatus: async (appid: number): Promise<{ isFree: boolean | null; excludedFromSharing: boolean | null }> => {
@@ -231,6 +243,14 @@ function installUi(): boolean {
     // Millennium 热重载时 appStore 偶尔比插件入口晚就绪；不要让空快照占满整个 20 秒刷新周期。
     const snapshot = buildSnapshot();
     if (snapshot.apps.length) ui.setData(snapshot);
+  } else if (ui.data.members.some((m: Member) => !m.name || !m.avatar)) {
+    // 初次打开库时，资料常比游戏列表晚到。仅检查成员，避免每 3 秒遍历所有游戏。
+    const members = readMembers();
+    const me = readMe();
+    if (me && me.accountId === ui.data.me?.accountId && members.length &&
+        JSON.stringify(members) !== JSON.stringify(ui.data.members)) {
+      ui.setData({ ...ui.data, me, members });
+    }
   }
   return true;
 }
@@ -332,14 +352,15 @@ const Status = () => {
   }, []);
 
   const line = (label: string, value: string, warn = false) => (
-    <div style={{ display: 'flex', gap: 8, fontSize: 12, lineHeight: '20px' }}>
-      <span style={{ opacity: 0.65, minWidth: 108 }}>{label}</span>
-      <span style={warn ? { color: '#e2a03f' } : undefined}>{value}</span>
+    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 14, fontSize: 14, padding: '10px 12px', background: '#ffffff08', marginBottom: 2 }}>
+      <span style={{ color: '#b8bcbf', flexShrink: 0 }}>{label}</span>
+      <span style={{ color: warn ? '#ffd55f' : '#dcdedf', textAlign: 'right' }}>{value}</span>
     </div>
   );
 
   return (
-    <div style={{ padding: '4px 0' }}>
+    <div style={{ padding: '6px 0', fontFamily: 'Motiva Sans, Arial, sans-serif' }}>
+      <div style={{ color: '#66c0f4', fontSize: 13, marginBottom: 8 }}>运行状态</div>
       {line('主窗口', state ? (state.doc ? '已找到' : '未找到（Steam 库还没打开？）') : '检测中…', state ? !state.doc : false)}
       {line('界面核心', state?.uiVersion ? `已挂载（v${state.uiVersion}）` : '未挂载', !state?.uiVersion)}
       {line('家庭成员', state ? `${state.members} 人` : '—')}
