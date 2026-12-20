@@ -1,6 +1,6 @@
 # Steam 家庭库透视 / Steam Family Library Owners
 
-[![Steam 库主页，左侧游戏列表和「最近游戏」卡片显示持有者头像与份数，右上角可按家庭成员筛选](assets/screenshots/library.png)](assets/screenshots/library.png)
+[![Steam 家庭库透视，查看游戏持有者和份数，按成员筛选](assets/screenshots/cover.png)](assets/screenshots/cover.png)
 
 [下载插件 / Download](https://github.com/Haku-Kuusaku/steam-family-library-owners/releases) · [安装与更新](#安装与更新) · [更新日志](CHANGELOG.md)
 
@@ -15,6 +15,8 @@
 ## 查看持有者和份数
 
 左侧游戏列表和封面右上角的头像表示谁持有这款游戏或软件，旁边的数字表示份数。头像超过显示上限时，`+N` 表示另有 N 位持有者，份数仍按实际数量显示。收藏夹预览不显示角标。
+
+[![Steam 库主页，左侧游戏列表和「最近游戏」卡片显示持有者头像与份数，右上角可按家庭成员筛选](assets/screenshots/library.png)](assets/screenshots/library.png)
 
 打开详情页即可查看成员名单。下图中，家庭库里有 3 份 Aseprite，分别由 3 位成员持有。
 
