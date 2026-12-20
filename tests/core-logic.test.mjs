@@ -431,3 +431,22 @@ test('快速滚动、复用图标及末尾收藏夹不影响其他列表行的�
   ui.dispose();
   assert.equal(frames.size, 0);
 });
+
+test('接下来畅玩单张横版首卡独立挂载，排除详情横幅、收藏拼图和其他同类图片', () => {
+  const find = runInNewContext(source + '\nfamilyLensShelfAnchor');
+  const rect = { width: 406, height: 190, top: 106 };
+  const card = { style: { width: '406px', height: '289px' }, contains: () => true,
+    getBoundingClientRect: () => ({ ...rect, height: 289 }) };
+  const item = { firstElementChild: {}, parentElement: { closest: () => ({}) } };
+  card.parentElement = item;
+  const img = { parentElement: card, src: '/assets/42/header.jpg', closest: () => item };
+  assert.equal(find(img, rect), card);
+  assert.equal(find(img, { ...rect, width: 192, height: 289 }), null);
+  assert.equal(find(img, { ...rect, width: 200, height: 94 }), null);
+  assert.equal(find({ closest: () => null }, rect), null);
+  const keys = new Set();
+  const feature = { isShelfFeature: true, key: 'header', rect, img };
+  assert.equal(familyLensKeepCards([feature], keys, 400, null).length, 1);
+  assert.equal(familyLensKeepCards([feature], keys, 400, 42).length, 0);
+  assert.equal(keys.size, 0);
+});

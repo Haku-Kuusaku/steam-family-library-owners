@@ -26,3 +26,6 @@
 .env
 .env.*
 !.env.example
+!/assets/screenshots/library.png
+!/assets/screenshots/owners.png
+!/assets/screenshots/settings.png

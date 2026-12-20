@@ -74,11 +74,31 @@ function familyLensMergeHomeIds(original, current, validIds) {
   return merged;
 }
 
+// 「接下来畅玩」首项由横幅和下方操作区组成，整架通常只有一张这种卡。
+function familyLensShelfAnchor(img, rect) {
+  if (rect.width < 150 || rect.height < 65 || rect.width < rect.height * 1.6 ||
+      rect.width > rect.height * 2.5) return null;
+  const item = img.closest('[role="listitem"]');
+  if (!item || !item.parentElement?.closest('[aria-label]')) return null;
+  // 最近游戏的日期标签可能排在卡片之前。
+  let card = img.parentElement;
+  while (card && card.parentElement !== item) card = card.parentElement;
+  if (!card?.contains(img) || !card.style.width || !card.style.height) return null;
+  const bounds = card.getBoundingClientRect();
+  if (Math.abs(bounds.width - rect.width) > bounds.width * 0.12 ||
+      bounds.height < rect.height * 0.9 || bounds.height > rect.height * 2 ||
+      Math.abs(bounds.top - rect.top) > 16) return null;
+  return card;
+}
+
 function familyLensKeepCards(raw, knownCardKeys, libraryRightEdge, detailAppId) {
   const counts = new Map();
-  for (const card of raw) counts.set(card.key, (counts.get(card.key) || 0) + 1);
+  for (const card of raw) {
+    if (!card.isShelfFeature) counts.set(card.key, (counts.get(card.key) || 0) + 1);
+  }
   return raw.filter((card) => {
     // 云同步异常、选中等状态会改变行类名，已识别的库列表行不要求有三个同类样本。
+    if (card.isShelfFeature) return detailAppId === null;
     if (card.isLibraryRow) return true;
     if (counts.get(card.key) >= 3) {
       knownCardKeys.add(card.key);
@@ -301,7 +321,7 @@ function createFamilyLensUi(host) {
   const doc = host.doc;
   const win = host.win;
   const NS = (host.meta && host.meta.namespace) || '__FAMILY_LENS__';
-  const VERSION = 84;
+  const VERSION = 85;
   const ACCOUNT_BASE = 76561197960265728n;
 
   function makeAvatar(raw, accountId, label, fallbackClass = '') {
@@ -813,7 +833,9 @@ function createFamilyLensUi(host) {
       // Steam 会在游戏卡下叠一张透明的同款封面；角标只应贴在可见那张上。
       if (!rowList && win.getComputedStyle(img.parentElement).opacity === '0') continue;
       // 排除详情页的 hero / logo 大图，它们不是库卡片
-      if (ir.width > 460 || ir.height > 700) continue;
+      const feature = !rowsOnly && !rowList && !/library_hero|library_logo/.test(src)
+        ? familyLensShelfAnchor(img, ir) : null;
+      if ((!feature && ir.width > 460) || ir.height > 700) continue;
       if (
         ir.bottom < -OVERSCAN ||
         ir.top > vh + OVERSCAN ||
@@ -824,11 +846,11 @@ function createFamilyLensUi(host) {
       }
       scanned++;
 
-      let anchor = null;
+      let anchor = feature;
       const cached = anchorCache.get(img);
-      if (cached && cached.src === src && cached.anchor?.isConnected && cached.anchor.contains(img)) {
+      if (!anchor && cached && cached.src === src && cached.anchor?.isConnected && cached.anchor.contains(img)) {
         anchor = cached.anchor;
-      } else {
+      } else if (!anchor) {
         anchor = computeAnchor(img, ir);
         anchorCache.set(img, { src, anchor });
       }
@@ -849,7 +871,7 @@ function createFamilyLensUi(host) {
       if (/\(\d+\)\s*$/.test(rowText)) continue;
 
       seen.add(anchor);
-      raw.push({ appid, anchor, img, rect, isLibraryRow, key: cardKey(anchor, rect) });
+      raw.push({ appid, anchor, img, rect, isLibraryRow, isShelfFeature: !!feature, key: cardKey(anchor, rect) });
     }
     if (rowsOnly) return raw;
     state.stats.scanned = scanned;

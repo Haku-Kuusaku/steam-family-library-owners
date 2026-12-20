@@ -5,7 +5,7 @@
 [plugin]
 id = "com.familylens.steamlibrary"
 name = "Steam 家庭库透视"
-version = "0.2.0"
+version = "0.2.1"
 author = "family-lens"
 description = "在 Steam 库里直观显示家庭共享游戏由哪些成员持有、共有几份，并支持按家庭成员筛选。"
 
