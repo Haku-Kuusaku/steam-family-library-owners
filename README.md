@@ -1,10 +1,14 @@
 # Steam 家庭库透视 / Steam Family Library Owners
 
-在 Steam 库里查看游戏和软件由哪些家庭成员持有、共有几份，并按成员筛选库内容。
+[![Steam 库主页，左侧游戏列表和「最近游戏」卡片显示持有者头像与份数，右上角可按家庭成员筛选](assets/screenshots/library.png)](assets/screenshots/library.png)
 
-See who owns each game or app in your Steam Family, how many copies there are, and filter your library by member.
+[下载插件 / Download](https://github.com/Haku-Kuusaku/steam-family-library-owners/releases) · [安装与更新](#安装与更新) · [更新日志](CHANGELOG.md)
 
-![Steam 库全景，左侧列表和游戏封面显示持有者头像与份数，右上角可按成员筛选](assets/screenshots/library.png)
+**家庭里谁有这款游戏？一共有几份？** 浏览 Steam 库时，游戏和软件的列表项与封面会显示持有者头像和份数。打开详情页，还能查看 Steam 提供的持有者名单。
+
+想找两个人都有的游戏？在顶栏选中两人的头像，再点「共同持有」。只选头像时，会显示两人中任意一人持有的游戏。
+
+**Steam Family Library Owners** is a community-made Millennium plugin. See who owns each game or app and how many copies your Steam Family has, right in your Steam Library. Select members to see titles owned by any of them, or choose **共同持有** to see only titles they all own.
 
 本插件通过 **Millennium** 在 Steam 客户端中运行，无需开启 CEF 远程调试端口或额外运行常驻注入器。本项目由社区开发，与 Valve 和 Millennium 官方无隶属关系。
 
